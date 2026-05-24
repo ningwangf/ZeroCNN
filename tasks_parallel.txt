@@ -1,0 +1,7 @@
+# One command per line. Each line is submitted as an independent SLURM job.
+# Edit this file based on the experiment slices you want to run.
+
+bash run_semantic_dz_scan.sh
+bash run_arch_compare.sh
+bash run_arch_tune.sh
+bash run_arch_loss_dz_scan.sh

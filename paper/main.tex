@@ -1,0 +1,671 @@
+\documentclass[10pt,conference]{IEEEtran}
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage{mathtools}
+
+\newcommand{\TODO}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\argmin}{\mathop{\mathrm{arg\,min}}}
+
+\title{A Phase Retrieval Benchmark of Defocus Scan, Loss Formulation, and Model Design}
+
+\author{
+\IEEEauthorblockN{Ning Wang, Alireza Sheikhsofla, Jonathan Petruccelli}
+\IEEEauthorblockA{Department of Physics,University at Albany\\
+Email: nwang3@albany.edu}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present a benchmark study of physics-informed residual phase retrieval in an instance-specific (case-by-case) setting. Our pipeline combines a transport-of-intensity-equation (TIE) phase prior, residual prediction with convolutional neural networks, and differentiable angular-spectrum forward propagation. We evaluate a full-factorial design over three axes: physical setting (single-plane or dual-plane), model architecture (baseline U-Net, inversion-consistency U-Net, or transformer-enhanced U-Net), and loss formulation (data, normalized data, total variation, or hybrid). The completed non-Gerchberg--Saxton benchmark contains 24 cases, 8 defocus scales, and 5 random seeds (960 runs). During training, checkpoint selection and early exit use shared intensity-domain criteria; final method ranking uses phase error against ground truth. The best non-Gerchberg--Saxton configuration is single-plane inversion-consistency U-Net with normalized-data loss (S-IN-Nm), with phase RMSE 0.06791, improving RMSE by 39.15\% over single-plane baseline U-Net with data loss (S-BN-Dt) and 48.74\% over dual-plane baseline (D-BN-Dt). Early-exit calibration gives a 19.38\% target-hit rate: mean realized savings are modest across all runs (7.49 epochs), but large for hit runs (95.19 epochs). Alignment and correlation diagnostics show that intensity-based optimization is useful but not a universal proxy for phase quality at fixed case/seed/defocus conditions. Gerchberg--Saxton post-refinement is conditionally helpful, but in the completed subset it does not exceed the best non-Gerchberg--Saxton result. These results provide a reproducible workflow for robust method selection and motivate a multi-sample shared-model benchmark as the next stage.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Phase retrieval, transport of intensity equation, physics-informed neural network, quantitative phase imaging, convolutional neural network, computational imaging.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Phase reconstruction is central to quantitative phase imaging (QPI) and many label-free microscopy applications \cite{park2018qpi,liu2023aiqpi}. In practical systems, the main challenge is not only average reconstruction accuracy, but robustness under defocus variation, optimization choice, architecture choice, and random seed effects. Methods that look strong under one configuration can degrade or become unstable under another. In addition, optimization-time intensity objectives are not always a tight proxy for final phase quality, and early-exit rules must be evaluated for both computation savings and quality impact. For practical deployment, phase retrieval therefore requires controlled, reproducible comparison across these interacting factors under realistic compute and acquisition constraints.
+
+Given measured intensity distributions at one or more defocus planes, estimate the corresponding object phase map with high fidelity in an \emph{instance-specific} setting. In this paper, each run is optimized case-by-case for one measurement instance (not a single global model trained across many different samples). Our operational question is: \emph{which combinations of physical setting, architecture, and loss formulation are most accurate and robust under defocus scanning and seed variability in per-case reconstruction?}
+
+
+Classical phase retrieval algorithms such as the transport of intensity equation (TIE) and iterative diffraction methods \cite{teague1985tie,gerchberg1972phase,fienup1982phase,shechtman2015phase} are physically grounded but can degrade under noise, boundary effects, and model mismatch. Learning-based methods improve flexibility but may violate physical consistency if the forward model is weakly enforced \cite{rivenson2018phase,li2022physicsenhanced,tu2025complex}. Existing studies frequently vary only one axis at a time (e.g., loss or architecture), and many do not jointly report defocus sensitivity, seed robustness, and model-selection alignment under one unified protocol. This leaves uncertainty about which design choices are truly reliable in practice.
+
+The major contributions of this paper are as follows:
+\begin{enumerate}
+\item A benchmark-oriented physics-informed framework that combines transport-of-intensity-equation prior initialization, residual convolutional neural network correction, and differentiable angular-spectrum propagation with numerical-aperture filtering.
+\item A full-factorial design across physical setting (single-plane/dual-plane), architecture (baseline U-Net, inversion-consistency U-Net, transformer-enhanced U-Net), and loss family (data, normalized data, total variation, hybrid), with explicit defocus-scale scans and unified case naming.
+\item A completed non-Gerchberg--Saxton benchmark covering 24 cases $\times$ 8 defocus scales $\times$ 5 seeds (960 runs), with fair protocol: shared intensity-domain selection/early-exit and phase-domain final ranking.
+\item Robust analysis beyond mean accuracy: paired-seed comparisons, median/IQR summaries, seed-sensitivity analysis, loss-selection versus oracle phase-selection alignment, and intensity-phase relationship diagnostics (pooled vs within-case).
+\item Quantified early-exit calibration and tradeoff analysis: baseline U-Net with data-loss median target calibration (80 runs), 19.38\% reached-target rate in the full matrix, modest mean realized savings overall, and large savings in hit-only runs.
+\item A Gerchberg--Saxton post-refinement extension showing conditional gains (helps selected cases) but no global improvement over the best non-Gerchberg--Saxton configuration in current completed results.
+\item A non-overwriting staged rerun framework (Version 2) for focused confirmation and diagnostics, enabling iterative evidence accumulation without replacing previous outputs.
+\end{enumerate}
+
+
+\section{Related Work}
+\subsection{Classical Phase Retrieval and TIE}
+Classical methods can be grouped into transport-equation-based inversion and iterative projection/optimization.
+TIE formulations \cite{teague1985tie,teague1985transport,paganin1998tie,zuo2020tie} are attractive because they directly connect phase gradients to through-focus intensity variation and can be efficient for weak-object regimes.
+However, their low-frequency instability and sensitivity to boundary conditions, defocus selection, and noise are well known in practice.
+Alternating-projection and related iterative methods, including Gerchberg--Saxton and Fienup variants \cite{gerchberg1972phase,fienup1982phase,shechtman2015phase}, are broadly applicable and physically grounded, but often require careful constraints and parameter tuning for stable convergence.
+Comparative analyses of projection-type solvers highlight substantial algorithm-dependent behavior across constraints and stopping criteria \cite{marchesini2007unified}.
+Beyond projection methods, convex and non-convex optimization formulations (e.g., PhaseLift and Wirtinger Flow) provide influential theoretical and algorithmic baselines for phase retrieval \cite{candes2013phaselift,candes2015wirtinger}.
+Ptychographic methods improve conditioning through measurement diversity \cite{maiden2009epie}, at the cost of more complex acquisition and computation.
+
+\subsection{Quantitative Phase Imaging in Biomedicine}
+QPI has become a key label-free tool in cell biology and biomedicine, where accurate phase maps are needed under practical constraints of speed, dose, and hardware simplicity \cite{park2018qpi}.
+Recent high-level reviews emphasize that robust phase recovery is still limited by model mismatch, noise, and cross-device generalization \cite{liu2023aiqpi,miao2025cdi}.
+These requirements motivate methods that preserve physical consistency while remaining computationally efficient for routine imaging workflows, including emerging system-level deployments such as endoscopic and metalens-based QPI \cite{moreno2024endoscope_dataset,shanker2024metalens_qpi}.
+
+\subsection{Learning-Based and Physics-Informed Methods}
+Early end-to-end deep phase-recovery work demonstrated that CNNs can learn intensity-to-phase mappings with high speed \cite{sinha2017lensless,rivenson2018phase,cherukara2018realtime}.
+Subsequent studies expanded to domain-specific settings and self-/weakly-supervised strategies, including dual-diffraction, Fourier-domain, and complex-valued learning variants \cite{li2022physicsenhanced,zhang2024fpr,dou2025cvnn_holography}.
+Broader reviews now categorize deep-learning support into pre-processing, in-processing, and post-processing roles \cite{liu2023aiqpi}, highlighting a central tradeoff:
+purely data-driven mappings can be fast but may lose physical consistency outside the training distribution.
+
+Physics-informed learning addresses this by embedding the forward model into the training objective or architecture \cite{raissi2019pinn,li2022physicsenhanced,yang2025selfsupervised_pinn}.
+These methods typically improve robustness but still vary in how explicitly they disentangle physical configuration effects (e.g., defocus) from objective design.
+In many published studies, either loss-formulation ablations are limited, defocus sensitivity is not systematically scanned under a common protocol, or optimization-time proxies (intensity-domain losses) are not explicitly audited against final phase-quality behavior.
+
+\subsection{Benchmark-Oriented Positioning}
+Recent benchmark-style efforts have appeared in adjacent optical tasks, such as deep super-resolution benchmarking in digital holography \cite{xu2025holo_sr_benchmark} and beam-shape-specific phase retrieval comparisons \cite{orieux2025beamshape_benchmark}.
+These studies are valuable for their target applications, but they are typically task-scoped and do not jointly benchmark defocus sensitivity, loss-family design, and architecture design under one unified protocol.
+In parallel, open datasets and calibration-oriented benchmarking efforts have improved reproducibility in specific systems \cite{moreno2024endoscope_dataset,kwee2020qpi_benchmarking}, but often without a full factorial evaluation and robustness diagnostics.
+Moreover, benchmark reporting usually emphasizes end metrics only; fewer studies quantify training-policy effects such as early-exit behavior under a shared target, or selection alignment between optimization objectives and final phase-domain quality.
+
+To place our contribution at the correct scope, we define two levels.
+\textbf{Benchmark V1} (this paper) is a controlled protocol in the current data regime:
+Plane $\times$ Architecture $\times$ Loss with explicit $dz$ scans, fixed training policy, shared intensity-domain model selection/early-exit, and phase-truth final ranking with paired-seed and robust statistics.
+\textbf{Benchmark V2} (roadmap) extends this to multi-sample settings where similar images can share one learned model, with sample-split generalization, classical+learning baselines, domain-shift tracks, and cross-sample statistical ranking.
+
+Accordingly, our claim is not that this is the first benchmark in all of phase retrieval, but that it is a reproducible benchmark framework for this physics-informed residual setting, with explicit interaction analysis across physical, objective, and model axes.
+Our completed V1 results further motivate this framing: intensity-phase coupling is clear at pooled scale but weak on average within fixed cases, and early-exit gains are strongly hit-rate dependent, so reliability analysis must go beyond single aggregated accuracy numbers.
+
+\section{Proposed Method}
+\subsection{Problem Definition and Core Idea}
+Given measured intensity image(s) under known defocus condition(s), our goal is to recover the object phase map $\phi$.
+We consider two physical observation settings:
+\begin{itemize}
+\item \textbf{Single-plane (S):} one defocused intensity measurement (e.g., $+dz$).
+\item \textbf{Dual-plane (D):} two defocused measurements ($+dz$ and $-dz$).
+\end{itemize}
+The inverse problem is ill-posed and sensitive to noise/model mismatch, so our core idea is to combine:
+\begin{itemize}
+\item a \textbf{physics prior} (TIE initialization) for low-frequency and global structure,
+\item a \textbf{learned residual correction} for high-frequency and mismatch compensation,
+\item a \textbf{differentiable forward physical model} to enforce intensity-domain consistency.
+\end{itemize}
+This yields a unified physics-informed residual learning framework rather than pure equation solving or pure black-box regression.
+
+\subsection{Forward Model and Notation}
+Let $\phi \in \mathbb{R}^{H\times W}$ denote the target phase. A forward propagation operator $\mathcal{F}_{z}(\cdot)$ maps phase to intensity at defocus $z$:
+\begin{equation}
+\hat{I}_{+} = \mathcal{F}_{+dz}(\phi), \quad \hat{I}_{-} = \mathcal{F}_{-dz}(\phi).
+\end{equation}
+In implementation, $\mathcal{F}_{z}$ uses an angular-spectrum propagator with NA-limited pupil filtering.
+Given object-plane amplitude map $A$ (from measured/known amplitude prior) and phase $\phi$, the complex field is
+\begin{equation}
+U_0(x,y)=\sqrt{A(x,y)}\,e^{j\phi(x,y)}.
+\end{equation}
+Its spatial-frequency representation is propagated by
+\begin{equation}
+U_z=\mathcal{F}^{-1}\!\left\{\mathcal{F}\{U_0\}\,H_z(f_x,f_y)\right\},
+\end{equation}
+with transfer function
+\begin{equation}
+\begin{split}
+H_z(f_x,f_y)=&\exp\!\left(jkz\sqrt{\max\!\left(0,\,1-\lambda^2(f_x^2+f_y^2)\right)}\right)\,\\
+&P_{\mathrm{NA}}(f_x,f_y),
+\end{split}
+\end{equation}
+where $k=2\pi/\lambda$, and $P_{\mathrm{NA}}$ is a circular NA pupil ($f_x^2+f_y^2\le (NA/\lambda)^2$) implemented with smooth edge tapering in code.
+Predicted intensity is
+\begin{equation}
+\hat{I}_z(x,y)=|U_z(x,y)|^2.
+\end{equation}
+
+\subsection{TIE Prior and Residual CNN}
+We use a TIE-based initialization to provide a physically meaningful low-frequency prior, then learn a residual correction.
+From two defocused intensity measurements, the axial derivative is approximated by
+\begin{equation}
+\frac{\partial I}{\partial z}\approx \frac{I_{+}-I_{-}}{2dz}.
+\end{equation}
+With $k=2\pi/\lambda$, TIE can be written as
+\begin{equation}
+\nabla_{\perp}\!\cdot\!\big(I_0\nabla_{\perp}\phi_0\big)=-k\frac{\partial I}{\partial z},
+\end{equation}
+where $I_0$ is the in-focus/reference intensity and $\phi_0$ is the initial phase estimate.
+In our pipeline, $\phi_0$ is precomputed and used as the model input prior, while the network predicts a residual phase map $\Delta\phi$:
+\begin{equation}
+\phi = \phi_0 + \Delta\phi.
+\end{equation}
+This residual parameterization narrows the optimization search space, improves stability, and lets the network focus on correcting TIE artifacts (e.g., boundary/noise/model-mismatch effects).
+
+\subsection{Network Architecture}
+We evaluate three architectures under the same physics-informed objective and optimizer settings (Adam \cite{kingma2015adam}).
+
+\textbf{BN (Baseline U-Net).}
+The backbone is a compact U-Net-style encoder-decoder \cite{ronneberger2015unet} with reflection-padded $3\times3$ convolutions (to reduce boundary artifacts), channel progression
+\begin{equation}
+[8,16,32,64,128],
+\end{equation}
+skip connections, and bilinear upsampling in the decoder.
+The output is a single-channel residual phase $\Delta\phi$.
+
+\textbf{IN (Inversion-Consistency U-Net).}
+IN shares the BN backbone but adds an inversion-consistency constraint.
+Let inversion be
+\begin{equation}
+\mathcal{I}(x)=x_{\max}+x_{\min}-x.
+\end{equation}
+With network output $\hat{y}=f_{\theta}(x)$ and inverted-path output $\hat{y}_{\mathrm{inv}}=f_{\theta}(\mathcal{I}(x))$, we define
+\begin{equation}
+\mathcal{L}_{\mathrm{inv}}=\left\|\hat{y}-\mathcal{I}\!\left(\hat{y}_{\mathrm{inv}}\right)\right\|_2^2.
+\end{equation}
+This regularizer encourages consistency under intensity inversion and can reduce seed sensitivity when properly weighted.
+
+\textbf{TE (Transformer-Enhanced U-Net).}
+TE first converts the input to patch-level embeddings via strided convolution, applies lightweight multi-head self-attention blocks in token space, reshapes to feature maps, upsamples to full resolution, and then feeds a U-Net head.
+Thus, TE augments BN with global-context modeling before residual phase decoding.
+
+All three models produce $\Delta\phi$ and share the same forward-physics loss framework described below, ensuring fair architecture comparison.
+
+\subsection{Loss Design}
+Define measured intensities $I_{+}, I_{-}$ and predictions $\hat{I}_{+}, \hat{I}_{-}$.
+\begin{align}
+\mathcal{L}_{+} &= \|\hat{I}_{+} - I_{+}\|_2^2, \\
+\mathcal{L}_{-} &= \|\hat{I}_{-} - I_{-}\|_2^2, \\
+\mathcal{L}_{\text{norm},+} &= \|z(\hat{I}_{+}) - z(I_{+})\|_2^2, \\
+\mathcal{L}_{\text{norm},-} &= \|z(\hat{I}_{-}) - z(I_{-})\|_2^2,
+\end{align}
+where $z(\cdot)$ is z-score normalization.
+
+Optional TV regularization:
+\begin{equation}
+\mathcal{L}_{\text{TV}} = \sum_{i,j}\left(|\phi_{i+1,j}-\phi_{i,j}| + |\phi_{i,j+1}-\phi_{i,j}|\right).
+\end{equation}
+
+In implementation, we use four explicit loss families (short codes in parentheses):
+\begin{align}
+\mathcal{L}_{\text{Dt}}^{S} &= \mathcal{L}_{+}, \\
+\mathcal{L}_{\text{Dt}}^{D} &= \mathcal{L}_{+} + \mathcal{L}_{-}, \\
+\mathcal{L}_{\text{Nm}}^{S} &= \mathcal{L}_{\text{norm},+}, \\
+\mathcal{L}_{\text{Nm}}^{D} &= \mathcal{L}_{\text{norm},+} + \mathcal{L}_{\text{norm},-}, \\
+\mathcal{L}_{\text{Tv}}^{S} &= \mathcal{L}_{+} + \lambda_{\text{tv}}\mathcal{L}_{\text{TV}}, \\
+\mathcal{L}_{\text{Tv}}^{D} &= \mathcal{L}_{+} + \mathcal{L}_{-} + \lambda_{\text{tv}}\mathcal{L}_{\text{TV}}, \\
+\mathcal{L}_{\text{Hy}}^{S} &= \mathcal{L}_{+} + \alpha \mathcal{L}_{\text{norm},+}, \\
+\mathcal{L}_{\text{Hy}}^{D} &= (\mathcal{L}_{+}+\mathcal{L}_{-}) + \alpha(\mathcal{L}_{\text{norm},+}+\mathcal{L}_{\text{norm},-}).
+\end{align}
+This clarifies that \textbf{Nm} is a pure normalized-data loss (not $\mathcal{L}_{\text{Dt}}+\mathcal{L}_{\text{Nm}}$), while \textbf{Hy} mixes Dt and Nm by coefficient $\alpha$.
+
+\subsection{Method Variants}
+The complete method space is the Cartesian product of physical setting, architecture, and loss family:
+\begin{equation}
+\mathcal{M}=\{S,D\}\times\{BN,IN,TE\}\times\{Dt,Nm,Tv,Hy\}.
+\end{equation}
+Each element in $\mathcal{M}$ is a case ID of the form \texttt{S|D-Arch-Loss}.
+A GS-enhanced variant is denoted by appending \texttt{-GS}, indicating post-training phase refinement with $K$ Gerchberg--Saxton iterations on the selected checkpoint output.
+
+\begin{table}[t]
+\centering
+\caption{Compact naming used in tables/figures.}
+\label{tab:case_defs}
+\begin{tabular}{p{0.16\linewidth}p{0.78\linewidth}}
+\toprule
+ID & Description \\
+\midrule
+\textbf{S/D} & Single-plane / dual-plane physical setting. \\
+\textbf{BN} & Baseline U-Net architecture. \\
+\textbf{IN} & Inversion-Consistency U-Net (intensity-inversion consistency regularization). \\
+\textbf{TE} & Transformer-Enhanced U-Net. \\
+\textbf{Dt/Nm/Tv/Hy} & Data / Norm / TV / Hybrid loss family. \\
+\textbf{Case ID} & \texttt{S|D-Arch-Loss}, e.g., \texttt{D-IN-Hy}. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Training-Selection Principle}
+Our framework separates \emph{optimization signal} from \emph{final quality criterion}.
+During training, network parameters are updated by the chosen loss family objective (Dt/Nm/Tv/Hy), and for IN we add inversion-consistency:
+\begin{equation}
+\mathcal{L}_{\text{IN}}=\mathcal{L}_{\text{family}}+\lambda_{\text{inv}}\mathcal{L}_{\text{inv}}.
+\end{equation}
+For BN and TE, $\lambda_{\text{inv}}=0$.
+For checkpoint selection and stopping control, we monitor a shared intensity-domain data term $\mathcal{L}_{\text{Data}}$:
+\begin{equation}
+\text{select }e^\star=\arg\min_{e}\ \mathcal{L}_{\text{Data}}^{(e)}.
+\end{equation}
+This choice is operationally practical because it is directly tied to the measurable forward-model consistency signal.
+However, the final scientific objective remains phase fidelity, so final method quality is evaluated in phase space.
+
+\subsection{Method Summary}
+The end-to-end method can be summarized as:
+\begin{itemize}
+\item Compute a TIE-based prior $\phi_0$ from defocused intensity observations.
+\item Predict residual phase $\Delta\phi$ with one of the architecture variants (BN/IN/TE), then form $\phi=\phi_0+\Delta\phi$.
+\item Propagate $\phi$ through the differentiable angular-spectrum model to synthesize intensity prediction(s).
+\item Train with one loss family (Dt/Nm/Tv/Hy), with optional IN regularization.
+\item Optionally apply GS post-refinement as a separate post-processing branch.
+\end{itemize}
+This modular design lets us study physical setting, model design, and objective design under one consistent framework.
+
+\section{Experiments}
+\subsection{Experimental Questions and Roadmap}
+This section answers three benchmark questions:
+\begin{itemize}
+\item \textbf{Q1 (performance):} which Plane$\times$Architecture$\times$Loss combinations produce the best phase accuracy?
+\item \textbf{Q2 (robustness):} how sensitive are methods to defocus selection and random seeds?
+\item \textbf{Q3 (selection fidelity):} when training is guided by intensity-domain loss, how reliably does that selection transfer to phase quality?
+\end{itemize}
+Accordingly, the section is organized as setup/protocol, full-matrix results, robustness/sensitivity analysis, optimization and selection diagnostics, GS extension, qualitative evidence (including Figures 3 and 4), and consolidated findings.
+
+\subsection{Experimental Setup}
+\subsubsection{Compute Environment}
+Experiments were executed on the University at Albany on-premises DGX cluster managed by SLURM.
+According to platform policy, the cluster contains 24 DGX nodes with 8 NVIDIA A100 GPUs per node (192 A100 GPUs total), user jobs are limited to at most 8 GPUs at once, and each job has a maximum runtime of 7 days.
+Jobs exceeding available quota/resources are queued until resources are released.
+Our benchmark runs in this paper used one GPU per job (\texttt{\#SBATCH --gpus=1}) on one node, inside an NGC TensorFlow container (\texttt{nvcr.io/nvidia/tensorflow:24.09-tf2-py3}).
+Because of the runtime cap, long training workflows should use checkpointing for resume across jobs.
+
+\begin{table}[t]
+\centering
+\caption{Verified platform and software configuration (run \#58273).}
+\label{tab:platform}
+\begin{tabular}{p{0.33\linewidth}p{0.60\linewidth}}
+\toprule
+Item & Value \\
+\midrule
+Institution / scheduler & University at Albany, SLURM \\
+Cluster overview & 24 DGX nodes, 8 A100 GPUs/node (192 A100 GPUs total) \\
+Platform limits & Max 8 GPUs per job; max job runtime 7 days \\
+Node / OS & Any allocated DGX node (example from one run: \texttt{dgx01}), Ubuntu 22.04.4 LTS, Linux 5.15 \\
+CPU & 2$\times$ AMD EPYC 7742 (256 logical CPUs total reported by node) \\
+System memory & 2.0 TiB total \\
+GPU allocation & 1 GPU requested and visible (\texttt{CUDA\_VISIBLE\_DEVICES=0}) \\
+GPU model & NVIDIA A100-SXM4-80GB (80 GB HBM) \\
+GPU driver & 570.172.08 \\
+Python & 3.10.12 \\
+TensorFlow & 2.16.1 (CUDA build, CUDA 12.6, cuDNN 9) \\
+Key packages & NumPy 1.26.4, pandas 2.3.3, matplotlib 3.10.6, scikit-image 0.25.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{Data Regime}
+Benchmark V1 uses an instance-specific single-sample setting: one object case with measured/simulated intensity maps and corresponding phase reference for evaluation.
+The pipeline follows the notebook inputs (in-focus/defocused intensities, amplitude prior, phase reference), and predicts residual phase on the native grid.
+No cross-sample train/validation split is used in this V1 per-case reconstruction regime.
+
+\subsubsection{Executed Pipelines}
+Two experiment groups were run:
+\begin{itemize}
+\item \textbf{Full non-GS matrix:} \texttt{run\_arch\_loss\_dz\_scan.sh} (24 cases, 8 $dz$ scales, 5 seeds).
+\item \textbf{GS extension:} \texttt{run\_arch\_loss\_dz\_scan\_gs.sh} plus parallel case launcher for post-refinement runs.
+\end{itemize}
+All comparable runs used the same default epoch cap (200), seed control, and optimizer/scheduler policy.
+
+\subsubsection{Run Accounting}
+The completed non-GS matrix contains
+\begin{equation}
+24\ \text{cases}\times 8\ dz\ \text{scales}\times 5\ \text{seeds}=960\ \text{runs}.
+\end{equation}
+Focused Stage-2 alignment diagnostics use 4 selected cases with 10 seeds each over 8 defocus scales (320 runs).
+GS post-refinement is reported on the completed single-plane BN/IN subset (8 cases).
+
+\subsection{Evaluation Protocol and Metrics}
+\subsubsection{Factorial Design}
+The benchmark matrix is
+\begin{equation}
+\{S,D\}\times\{BN,IN,TE\}\times\{Dt,Nm,Tv,Hy\},
+\end{equation}
+which yields 24 cases under IDs \texttt{S|D-Arch-Loss}.
+Each case is evaluated over a shared $dz$-scale grid and multiple seeds.
+
+\subsubsection{Two-Stage Metric Logic}
+We use a strict separation between optimization and final comparison:
+\begin{itemize}
+\item \textbf{Training-time selection/early-exit:} intensity-domain criteria.
+\item \textbf{Final method ranking:} phase-domain metrics against truth.
+\end{itemize}
+This makes intensity loss a necessary optimization signal, but not a sufficient guarantee of best phase quality.
+Primary final metric is phase RMSE:
+\begin{equation}
+\mathrm{RMSE}(\phi,\phi^\star)=\sqrt{\frac{1}{HW}\sum_{i,j}(\phi_{i,j}-\phi^\star_{i,j})^2}.
+\end{equation}
+Phase SSIM \cite{wang2004ssim} and physics-domain RMSE are secondary metrics.
+
+\subsubsection{Aggregation and Ranking}
+For each (case, $dz$), we report mean/std over seeds, plus robust statistics (median/IQR).
+Case-level best $dz$ is selected by minimum mean phase RMSE.
+Paired-seed and oracle-alignment diagnostics are reported as auxiliary reliability analysis.
+
+\subsection{Main Benchmark Results}
+Table~\ref{tab:main_best_full} reports all 24 Plane$\times$Architecture$\times$Loss cases at each case's best scanned $dz$.
+The best non-GS configuration is \textbf{S-IN-Nm} at $dz$ scale $=0.8$, with phase RMSE $0.06791$ and SSIM $0.59882$.
+Relative to baseline references, this corresponds to RMSE reductions of \textbf{39.15\%} versus S-BN-Dt and \textbf{48.74\%} versus D-BN-Dt.
+
+The top of the RMSE ranking is not only an accuracy ranking, but also a reliability ranking.
+S-IN-Nm combines the lowest mean RMSE with very small spread ($\sigma=0.00389$), while the next two mean-RMSE candidates (S-IN-Hy and S-IN-Dt) have substantially larger spread ($\sigma\approx 0.039$), indicating higher seed sensitivity despite competitive mean values.
+Using a simple risk-adjusted criterion (mean$+\sigma$), S-IN-Nm remains the strongest case by a clear margin.
+This supports selecting S-IN-Nm as the primary method candidate, not only because of its mean accuracy but because its uncertainty band is narrow.
+
+At matrix level, three structural findings emerge directly from Table~\ref{tab:main_best_full} and Figure~\ref{fig:dz_scan_curves}.
+First, loss family is the dominant factor in this benchmark: Nm and Hy generally occupy the top of the ranking, Dt is intermediate, and Tv is consistently high-error.
+Second, best defocus is case dependent rather than globally fixed: best-$dz$ values spread across 0.8--1.3 (with concentration near 1.0 but clear top cases at 0.8 and 1.3), so fixed-$dz$ comparison would miss strong configurations.
+Third, dual-plane is not uniformly better than single-plane under best-$dz$ selection: some matched architecture/loss pairs improve with D, while others degrade, so plane choice must be treated as an empirical factor rather than an a priori improvement.
+
+Finally, SSIM and RMSE should be interpreted jointly but not interchangeably.
+Across the 24 best-$dz$ rows, SSIM can favor cases that are not RMSE-optimal (notably in some Tv settings), so this work keeps phase RMSE as the primary ranking target and uses SSIM as a complementary structural-quality indicator.
+Therefore, the main benchmark conclusion is two-fold: \textbf{S-IN-Nm is the best accuracy-stability tradeoff in the current matrix}, and \textbf{fair method comparison requires both defocus scan and robust statistics, not mean-only single-setting ranking}.
+
+\begin{table*}[t]
+\centering
+\caption{All Plane$\times$Architecture$\times$Loss combinations in the 960-run full matrix, each reported at its best scanned $dz$ (sorted by phase RMSE mean). Absolute defocus values are computed as $dz=\text{scale}\times 12.5\,\mu\mathrm{m}$ (from the baseline setting $Z=12.5$). Percentage columns use a unified reference baseline S-BN-Dt.}
+\label{tab:main_best_full}
+\scriptsize
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lcccccccccc}
+\toprule
+Case & Best $dz$ scale & Best $dz$ ($\mu$m) & RMSE mean $\downarrow$ & RMSE std $\downarrow$ & RMSE median $\downarrow$ & RMSE IQR $\downarrow$ & SSIM mean $\uparrow$ & Cat. & RMSE (\%) $\uparrow$ & SSIM (\%) $\uparrow$ \\
+\midrule
+S-IN-Nm & 0.8 & 10.00 & 0.06791 & 0.00389 & 0.06638 & 0.00485 & 0.59882 & 0 & 39.15 & 243.77 \\
+S-IN-Hy & 0.8 & 10.00 & 0.08813 & 0.03902 & 0.07009 & 0.01888 & 0.25883 & 1 & 21.04 & 48.59 \\
+S-IN-Dt & 1.3 & 16.25 & 0.09020 & 0.03814 & 0.08275 & 0.02093 & 0.37218 & 1 & 19.18 & 113.66 \\
+D-IN-Nm & 1.3 & 16.25 & 0.09466 & 0.02699 & 0.08075 & 0.01091 & 0.34406 & 1 & 15.19 & 97.52 \\
+D-BN-Hy & 1.1 & 13.75 & 0.09512 & 0.02021 & 0.08480 & 0.03071 & 0.17914 & 0 & 14.77 & 2.84 \\
+D-BN-Nm & 1.0 & 12.50 & 0.10709 & 0.01937 & 0.11541 & 0.02692 & 0.16034 & 0 & 4.05 & -7.95 \\
+D-IN-Dt & 1.2 & 15.00 & 0.11027 & 0.03847 & 0.10792 & 0.02685 & 0.24306 & 0 & 1.20 & 39.54 \\
+S-BN-Hy & 1.0 & 12.50 & 0.11112 & 0.01682 & 0.10325 & 0.02755 & 0.15364 & 0 & 0.44 & -11.80 \\
+S-BN-Dt & 1.3 & 16.25 & 0.11161 & 0.01769 & 0.10476 & 0.02081 & 0.17419 & 0 & 0.00 & 0.00 \\
+S-TE-Hy & 0.8 & 10.00 & 0.11370 & 0.02901 & 0.12471 & 0.04466 & 0.15787 & 0 & -1.87 & -9.37 \\
+S-TE-Nm & 0.9 & 11.25 & 0.11490 & 0.01588 & 0.11024 & 0.00624 & 0.15985 & 1 & -2.95 & -8.23 \\
+D-TE-Nm & 1.0 & 12.50 & 0.11518 & 0.04051 & 0.12065 & 0.03518 & 0.28232 & 0 & -3.20 & 62.08 \\
+S-TE-Dt & 0.8 & 10.00 & 0.11532 & 0.01612 & 0.11745 & 0.00837 & 0.15424 & 0 & -3.32 & -11.45 \\
+D-IN-Hy & 1.2 & 15.00 & 0.11980 & 0.03803 & 0.12168 & 0.03040 & 0.29536 & 0 & -7.34 & 69.56 \\
+D-TE-Hy & 1.0 & 12.50 & 0.12670 & 0.01444 & 0.12365 & 0.01137 & 0.14288 & 0 & -13.52 & -17.97 \\
+S-BN-Nm & 1.0 & 12.50 & 0.12971 & 0.02926 & 0.13272 & 0.01707 & 0.17659 & 0 & -16.22 & 1.38 \\
+D-BN-Dt & 1.0 & 12.50 & 0.13250 & 0.05537 & 0.11181 & 0.03529 & 0.16076 & 0 & -18.72 & -7.71 \\
+D-TE-Dt & 1.0 & 12.50 & 0.14805 & 0.05125 & 0.14238 & 0.07721 & 0.14106 & 0 & -32.65 & -19.02 \\
+S-BN-Tv & 1.1 & 13.75 & 0.29027 & 0.01789 & 0.29132 & 0.02433 & 0.26226 & 0 & -160.08 & 50.56 \\
+D-BN-Tv & 1.0 & 12.50 & 0.29191 & 0.03338 & 0.29889 & 0.01831 & 0.50565 & 0 & -161.54 & 190.29 \\
+D-IN-Tv & 1.3 & 16.25 & 0.41488 & 0.07523 & 0.41629 & 0.04954 & 0.12858 & 0 & -271.72 & -26.18 \\
+S-IN-Tv & 0.9 & 11.25 & 0.44030 & 0.07648 & 0.44510 & 0.03544 & 0.12761 & 0 & -294.50 & -26.74 \\
+S-TE-Tv & 1.0 & 12.50 & 0.45115 & 0.16231 & 0.38559 & 0.21579 & 0.19920 & 0 & -304.22 & 14.36 \\
+D-TE-Tv & 1.1 & 13.75 & 0.51451 & 0.16623 & 0.46069 & 0.05594 & 0.37783 & 1 & -360.99 & 116.91 \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/arch_loss_dz_curves.png}
+\caption{Phase RMSE and shared intensity loss trends across defocus scales for all 24 cases.}
+\label{fig:dz_scan_curves}
+\end{figure}
+
+\subsection{Ablation, Robustness, and Sensitivity}
+\subsubsection{Loss Family Effect}
+Loss formulation is the strongest driver of performance in the 24-case matrix.
+Using the best-$dz$ rows in Table~\ref{tab:main_best_full}, mean phase RMSE by loss family is:
+Nm (0.10491), Hy (0.10910), Dt (0.11799), and Tv (0.40050).
+Thus, Nm and Hy form the clear top tier, Dt is intermediate, and Tv is strongly degraded in this dataset.
+This conclusion is also consistent with Figure~\ref{fig:dz_scan_curves}: Nm/Hy curves generally occupy lower RMSE bands over defocus, while Tv remains high across most settings.
+Practically, loss choice should be treated as a first-order design decision before fine-grained architecture tuning.
+
+\subsubsection{Defocus Sensitivity}
+Defocus sensitivity is substantial and method dependent.
+Among the 24 cases, best-$dz$ is distributed across six scales (0.8, 0.9, 1.0, 1.1, 1.2, 1.3), with counts 4, 2, 9, 3, 2, and 4 cases, respectively.
+Although $dz$ scale $=1.0$ is most frequent, several top-performing cases occur away from 1.0 (notably S-IN-Nm and S-IN-Hy at 0.8, and S-IN-Dt and D-IN-Nm at 1.3).
+Therefore, single-$dz$ reporting can hide strong configurations and mis-rank methods; full $dz$ scan is required for fair comparison.
+
+\subsubsection{Architecture Effect}
+Architecture effect is coupled to loss family and should not be interpreted in isolation.
+In the top-6 RMSE cases, IN appears 4 times and BN appears 2 times (TE appears 0 times), showing IN's strong best-case capability under Nm/Hy.
+However, architecture averages are influenced by loss interactions and tail behavior: mean RMSE over best-$dz$ rows is BN 0.15867, IN 0.17827, TE 0.21244, while IN still provides the single best point (S-IN-Nm, 0.06791).
+This indicates that IN has higher upside but can be variance-sensitive in some loss settings, whereas BN is often a steadier fallback.
+TE remains competitive in selected cases but does not reach the top frontier in the current matrix.
+
+\subsubsection{Seed Robustness}
+Seed robustness is highly case dependent and materially affects model selection confidence.
+S-IN-Nm is both accurate and stable (RMSE std 0.00389, catastrophic count 0), which is why it remains the best practical candidate after robustness filtering.
+By contrast, catastrophic seeds occur in 5/24 cases in Table~\ref{tab:main_best_full} (S-IN-Hy, S-IN-Dt, D-IN-Nm, S-TE-Nm, D-TE-Tv), showing that low mean RMSE alone can be misleading.
+This is visible in uncertainty ranges: S-IN-Hy and S-IN-Dt have competitive means but wide spreads ($\sigma\approx 0.039$), which weakens reliability.
+Therefore, robust reporting must include at least mean/std plus median/IQR and catastrophic-count information, rather than mean-only ranking.
+
+\subsection{Optimization and Selection Diagnostics}
+\subsubsection{Early-Exit Target Calibration and Tradeoff}
+For \texttt{target\_mode=bn\_data\_median}, early-exit thresholds are calibrated from BN-Dt reference runs before full-matrix execution:
+\begin{equation}
+2\ \text{planes} \times 8\ dz\ \text{scales} \times 5\ \text{seeds}=80\ \text{runs}.
+\end{equation}
+For each (plane, $dz$), the median best shared intensity loss is used as the stopping target.
+
+\begin{table}[t]
+\centering
+\caption{BN-Dt median early-exit targets used for calibration (5 seeds per entry).}
+\label{tab:bn_dt_targets}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccccccc}
+\toprule
+Plane & 0.6 & 0.7 & 0.8 & 0.9 & 1.0 & 1.1 & 1.2 & 1.3 \\
+\midrule
+S & 0.00171 & 0.00205 & 0.00183 & 0.00168 & 0.00174 & 0.00152 & 0.00181 & 0.00198 \\
+D & 0.00367 & 0.00363 & 0.00386 & 0.00428 & 0.00343 & 0.00365 & 0.00395 & 0.00445 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+Early exit is triggered after $k=3$ consecutive threshold hits.
+We summarize the outcome in three levels:
+\begin{itemize}
+\item \textbf{Hit rate (coverage):} in the full 960 runs, the target is reached in 19.38\% of runs (10.42\% single-plane, 28.33\% dual-plane), i.e., roughly 1 in 5 runs.
+\item \textbf{Overall realized savings:} averaged over all 960 runs (including no-hit runs), mean saved epochs are 7.49 when savings are computed from actual stopping epoch (\texttt{observed\_epochs}), so global speedup is modest.
+\item \textbf{Hit-only target-reaching savings:} conditioned on target-hit runs, mean savings from first target-hit epoch are 95.19 (median 63), showing strong potential acceleration once the hit regime is entered.
+\end{itemize}
+Therefore, the practical effect is asymmetric: strong acceleration for hit runs, but limited end-to-end acceleration because hit frequency is low.
+
+\begin{table}[t]
+\centering
+\caption{Early-exit efficiency and quality-gap summary. Full-matrix rows are from the 960-run benchmark; Stage-2 rows use the alignment-enabled subset (4 cases, 8 defocus scales, 10 seeds; 320 runs).}
+\label{tab:early_exit_tradeoff}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+Subset & Reached rate (\%) & Mean saved epochs & Median saved epochs & Mean $\Delta$RMSE$_{\text{oracle}}$ \\
+\midrule
+Full matrix (all) & 19.38 & 7.49 & 0.00 & -- \\
+Full matrix (single) & 10.42 & 5.84 & 0.00 & -- \\
+Full matrix (dual) & 28.33 & 9.13 & 0.00 & -- \\
+Full matrix (hit-only) & 100.00 & 95.19 & 63.00 & -- \\
+\midrule
+Stage-2 (all) & 18.44 & 13.18 & 0.00 & 0.06994 \\
+Stage-2 (hit-only) & 100.00 & 71.51 & 70.00 & 0.06969 \\
+Stage-2 (no-hit) & 0.00 & 0.00 & 0.00 & 0.07000 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsubsection{Selection-Alignment (Stage 2)}
+Stage 2 explicitly audits whether training-time loss selection is consistent with phase-truth selection.
+When \texttt{SELECTION\_ALIGNMENT=on}, the optimization process is unchanged (same objective, same early-exit rule, same restored checkpoint by minimum training loss), but additional per-epoch oracle traces are recorded for analysis.
+
+For each run, let
+\begin{itemize}
+\item $e_{\text{loss}}$: epoch selected by minimum training loss (actual protocol),
+\item $e_{\text{oracle}}$: epoch with minimum phase RMSE to ground truth (oracle-only, not used for selection).
+\end{itemize}
+We report:
+\begin{equation}
+\Delta e = |e_{\text{loss}}-e_{\text{oracle}}|,
+\end{equation}
+and
+\begin{equation}
+\Delta \mathrm{RMSE}_{\text{oracle}}=
+\mathrm{RMSE}(e_{\text{loss}})-\mathrm{RMSE}(e_{\text{oracle}}).
+\end{equation}
+Smaller values indicate stronger alignment between intensity-domain selection and phase-domain quality.
+
+Stage 2 is run on four top candidates (10 seeds per case): S-IN-Nm, S-IN-Hy, D-IN-Nm, and D-BN-Hy.
+Table~\ref{tab:stage2_alignment} reports best-$dz$ performance and alignment gaps.
+S-IN-Nm remains strongest in phase RMSE among these four focused cases, while D-BN-Hy shows the smallest alignment gap.
+Therefore, Stage-2 results support using loss-based selection in the main pipeline, but also show that alignment reliability is case dependent and should be monitored for top candidates.
+
+\begin{table}[t]
+\centering
+\caption{Stage-2 focused alignment diagnostics at each case's best $dz$ (10 seeds per case). $\Delta$RMSE is RMSE(loss-selected) $-$ RMSE(oracle-selected), so smaller is better.}
+\label{tab:stage2_alignment}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+Case & Best $dz$ & RMSE $\downarrow$ & SSIM $\uparrow$ & Epoch gap mean $\downarrow$ & $\Delta$RMSE mean $\downarrow$ \\
+\midrule
+S-IN-Nm & 1.0 & 0.07614 & 0.43929 & 58.60 & 0.01171 \\
+S-IN-Hy & 0.8 & 0.09795 & 0.33677 & 73.60 & 0.03585 \\
+D-IN-Nm & 1.2 & 0.08019 & 0.27391 & 74.10 & 0.01636 \\
+D-BN-Hy & 0.6 & 0.12926 & 0.14807 & 79.00 & 0.00634 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsubsection{Intensity-Phase Relationship}
+To test whether intensity-domain error is a reliable phase-quality proxy, we computed correlations from
+\texttt{all\_runs.csv} and \texttt{best\_dz\_by\_case.csv}.
+The results in Table~\ref{tab:intensity_phase_relation} show a scale-dependent pattern:
+\begin{itemize}
+\item \textbf{Pooled across all 960 runs:} intensity RMSE and phase RMSE are positively correlated (Pearson 0.76716, Spearman 0.51387), so lower intensity error often accompanies lower phase error at benchmark-wide scale.
+\item \textbf{Across 24 best-$dz$ case summaries:} correlation remains high in Pearson (0.85652) but only moderate in rank order (Spearman 0.44522), indicating partial ranking inconsistency between intensity and phase criteria.
+\item \textbf{Within fixed cases:} average correlation is weak (mean Pearson 0.16518, mean Spearman 0.11445), with large spread (Pearson range $[-0.39828,\,0.84285]$).
+\item \textbf{Sign flips occur:} 8/24 cases have negative within-case Pearson correlation and 10/24 have negative within-case Spearman correlation.
+\end{itemize}
+Therefore, intensity loss is suitable for optimization-time control, but it is not a universally reliable surrogate for final phase quality inside a given case/seed/$dz$ regime.
+
+\begin{table}[t]
+\centering
+\caption{Intensity-phase relationship diagnostics from the completed benchmark.}
+\label{tab:intensity_phase_relation}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccc}
+\toprule
+Statistic set & Samples & Pearson & Spearman \\
+\midrule
+All runs (24$\times$8$\times$5) & 960 & 0.76716 & 0.51387 \\
+Best-$dz$ per case & 24 & 0.85652 & 0.44522 \\
+Within-case mean correlation & 24 cases & 0.16518 & 0.11445 \\
+Within-case Pearson range & 24 cases & [-0.39828, 0.84285] & -- \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+Correlation analysis and Stage-2 alignment diagnostics are complementary rather than redundant:
+correlation describes statistical association, while Stage-2 alignment (Table~\ref{tab:stage2_alignment}) audits checkpoint-selection reliability.
+Together they support a practical rule: keep loss-based selection as the operational policy, but validate top candidates with alignment diagnostics before final conclusions.
+
+\subsection{GS Post-Refinement Results}
+We evaluated GS post-refinement on the completed single-plane subset (8 cases: BN/IN $\times$ Dt/Nm/Tv/Hy).
+GS is conditionally beneficial: it improves some cases (notably IN-Hy and BN-Nm) but worsens others.
+Best GS in this subset is S-IN-Hy (0.06845), which does not surpass best non-GS S-IN-Nm (0.06791).
+Mean pooled pre/post-GS gain is small ($\sim$0.15\% RMSE).
+
+\begin{table}[t]
+\centering
+\caption{GS post-refinement vs non-GS at each case's best scanned $dz$ in the completed GS subset (single-plane BN/IN $\times$ Dt/Nm/Tv/Hy). Positive $\Delta$ means GS improves RMSE.}
+\label{tab:gs_casewise}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+Case & Non-GS RMSE $\downarrow$ & GS RMSE $\downarrow$ & $\Delta$ (Non-GS$-$GS) & GS Benefit \\
+\midrule
+S-BN-Dt & 0.11161 & 0.13716 & -0.02556 & No \\
+S-BN-Nm & 0.12971 & 0.08789 &  0.04182 & Yes \\
+S-BN-Hy & 0.11112 & 0.12073 & -0.00961 & No \\
+S-BN-Tv & 0.29027 & 0.29134 & -0.00106 & No \\
+S-IN-Dt & 0.09020 & 0.08447 &  0.00573 & Yes \\
+S-IN-Nm & 0.06791 & 0.09414 & -0.02623 & No \\
+S-IN-Hy & 0.08813 & 0.06845 &  0.01968 & Yes \\
+S-IN-Tv & 0.44030 & 0.45333 & -0.01303 & No \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsection{Qualitative and Physics Evidence}
+\subsubsection{Phase/Intensity Visual Comparison (Figures 2 and 3)}
+Figure~\ref{fig:best_case_visual} compares truth, baseline (S-BN-Dt, fixed $dz$ scale $=1.0$), and best non-GS case (S-IN-Nm, $dz$ scale $=0.8$) for both phase (top row) and intensity at $+dz$ (bottom row).
+Figure~\ref{fig:tie_best_visual} adds the TIE-prior baseline comparison.
+Three qualitative conclusions are consistent across these two figures.
+First, in phase maps, the best case better recovers the object boundary shape and the bright localized inclusion than the baseline; the baseline appears over-smoothed and loses internal contrast.
+Second, in the corresponding $+dz$ intensity maps, both baseline and best case preserve the global ring-like diffraction structure, but the best case is visually closer to the measured pattern around boundary transitions and the bright hotspot neighborhood.
+Third, comparison against the TIE baseline confirms that the gain is not only versus the neural baseline but also versus the physics-prior estimate itself, supporting the value of residual correction on top of TIE initialization.
+Overall, Figures~2--3 provide structure-level evidence that the main RMSE gains correspond to visually meaningful phase improvement rather than metric-only changes.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig/qual_notebook_baseline_vs_best.png}
+\caption{Truth vs baseline vs best case: phase (top row) and intensity at $+dz$ (bottom row). Baseline is single-plane BN-Dt at fixed $dz$ scale $=1.0$; best case is S-IN-Nm at $dz$ scale $=0.8$.}
+\label{fig:best_case_visual}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig/qual_tie_vs_best.png}
+\caption{Truth vs TIE baseline vs best case: phase (top row) and intensity at $+dz$ (bottom row).}
+\label{fig:tie_best_visual}
+\end{figure*}
+
+\subsubsection{Shared-$dz$ Residual Analysis (Figure 4)}
+For shared-$dz$ physics fairness, dIdz residual maps are compared at reference $dz$ scale $=1.0$ in Figure~\ref{fig:didz_residual_shared}.
+The residual maps show two important patterns.
+First, large residual energy is concentrated around object boundaries and the bright inclusion region for both methods, indicating that these are the dominant physically difficult regions.
+Second, the right panel (absolute-residual difference) shows mostly localized differences rather than a uniform global reduction, i.e., the best method does not simply scale residual magnitude down everywhere.
+This is consistent with the quantitative diagnostics in Section~IV: phase quality can improve substantially even when intensity-domain residual differences are moderate and spatially localized.
+Therefore, Figure~4 supports the paper's main methodological point that intensity-domain consistency is necessary for training, but by itself is not a complete proxy for final phase fidelity.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig/didz_residual_notebook_baseline_vs_best.png}
+\caption{Shared-$dz$ dIdz residual comparison (reference $dz$ scale $=1.0$): baseline vs best case. Left/middle: residual maps; right: absolute-residual difference.}
+\label{fig:didz_residual_shared}
+\end{figure*}
+
+\subsection{Experimental Findings and Limitations}
+The full evidence supports the following conclusions for this V1 setting:
+\begin{itemize}
+\item \textbf{Best overall non-GS case:} S-IN-Nm is the strongest and most stable top performer in the completed matrix.
+\item \textbf{Loss family dominates:} Nm/Hy are generally preferable; Tv is not a default choice in this dataset.
+\item \textbf{Defocus tuning is necessary:} best $dz$ is case dependent, so fixed-$dz$ ranking is inadequate.
+\item \textbf{Seed robustness matters:} catastrophic outliers exist in some cases; robust statistics are required.
+\item \textbf{Intensity-domain selection has limits:} pooled intensity-phase relation is clear, but within-case coupling is weak on average.
+\item \textbf{GS is conditional:} useful for selected cases but not a uniform improvement over best non-GS.
+\end{itemize}
+
+A key limitation is scope: V1 is instance-specific and does not yet establish cross-sample shared-model generalization.
+The next step (Benchmark V2) is multi-sample evaluation with train/validation/test splits, domain-shift tracks, and cross-sample statistical ranking under the same fairness rule (intensity-domain optimization criteria, phase-domain final ranking).
+\section{Conclusion}
+This work establishes Benchmark V1 for physics-informed residual phase retrieval in an instance-specific setting, combining TIE initialization, residual learning, and differentiable angular-spectrum consistency in a unified protocol. The completed non-GS benchmark covers 24 Plane$\times$Architecture$\times$Loss cases, 8 defocus scales, and 5 seeds (960 runs). The strongest configuration is \textbf{S-IN-Nm} (RMSE 0.06791), with RMSE reductions of 39.15\% versus S-BN-Dt and 48.74\% versus D-BN-Dt. The full matrix further shows that loss design is the dominant axis (Nm/Hy $>$ Dt $\gg$ Tv), best defocus is case dependent, and dual-plane is not uniformly superior under best-$dz$ selection.
+
+Beyond raw ranking, the benchmark clarifies reliability and optimization behavior. Seed sensitivity is method dependent, with catastrophic outliers present in several cases, so robust statistics (mean/std plus median/IQR and catastrophic count) are required for defensible conclusions. Stage-2 selection-alignment diagnostics show that loss-based checkpoint selection is useful but case dependent in phase fidelity (mean $\Delta$RMSE to oracle ranges from 0.00634 to 0.03585 across focused cases). Intensity-phase analysis is consistent with this: pooled correlation is clear, but within-case coupling is weak on average and can flip sign, confirming that intensity-domain optimization is necessary but not sufficient for phase-optimal selection.
+
+Efficiency and extension analyses provide practical guidance. Early-exit calibration using BN-Dt median targets yields a 19.38\% hit rate and modest realized global savings (7.49 epochs on average from actual stopping), while hit runs can save substantially more in first-target terms. GS post-refinement is conditional rather than universal: it improves selected cases but does not surpass the best non-GS result in the completed subset. Together with qualitative and residual-map evidence, these results support a reproducible workflow: prioritize Nm/Hy candidates, perform explicit $dz$ scan, and finalize model choice with multi-seed robustness and alignment diagnostics. Future Benchmark V2 will extend this framework to multi-sample shared-model evaluation, domain-shift testing, and cross-sample statistical ranking.
+
+\section*{Acknowledgment}
+\TODO{Add grants, collaborators, and lab support.}
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

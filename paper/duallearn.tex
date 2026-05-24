@@ -1,0 +1,652 @@
+\documentclass[10pt,conference]{IEEEtran}
+
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage{mathtools}
+
+\newcommand{\TODO}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\argmin}{\mathop{\mathrm{arg\,min}}}
+
+\title{Benchmarking Joint Phase-Defocus Optimization: Intensity-Based Selection, Optimization Design, and Sensitivity Analysis}
+
+\author{
+\IEEEauthorblockN{Ning Wang, Alireza Sheikhsofla, Jonathan Petruccelli}
+\IEEEauthorblockA{Department of Physics,University at Albany\\
+Email: nwang3@albany.edu}
+}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present a benchmark for physics-informed, instance-specific phase retrieval under \emph{approximate} defocus knowledge, where exact defocus spacing is unavailable and phase-truth supervision is not used for training. The benchmark is designed to answer three questions: (1) whether intensity-domain optimization can serve as a reliable proxy for phase quality in joint phase-defocus estimation, (2) which optimization and model-design choices recover high-quality phase-defocus pairs, and (3) how sensitive performance is to initialization and random seed. Our framework combines transport-of-intensity-equation initialization, residual convolutional neural network phase parameterization, and differentiable angular-spectrum propagation with jointly optimized defocus scale. We evaluate a full \(2\times 3\times 4\) matrix over plane setting (single-plane or dual-plane), architecture (baseline U-Net, inversion-consistency U-Net, and transformer-enhanced U-Net), and loss design (data fidelity, normalized-intensity loss, total-variation-regularized loss, and a hybrid data-plus-normalized loss), with multi-seed and multi-initial-scale runs. In the completed non-Gerchberg--Saxton matrix (600 runs), the best single run reaches Phase RMSE \(=0.05208\), while robust case-level ranking favors a single-plane inversion-consistency configuration with normalized-intensity loss (mean Phase RMSE \(=0.06661\)). Paired Gerchberg--Saxton post-refinement over 600 matched runs improves Phase RMSE in 54.8\% of runs and achieves the overall best run (Phase RMSE \(=0.03788\)). Critically, we find strong coupling between final Intensity RMSE and Phase RMSE (non-Gerchberg--Saxton Pearson/Spearman \(=0.749/0.613\), Gerchberg--Saxton \(=0.764/0.642\)), supporting intensity-based selection as a practical proxy \emph{within this physics-consistent benchmark regime}. The results provide a reproducible benchmark protocol and robust selection criteria for joint phase-defocus recovery when only approximate defocus information is available.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Phase retrieval, transport of intensity equation, physics-informed neural network, quantitative phase imaging, convolutional neural network, computational imaging.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Accurate phase reconstruction is a core requirement in quantitative phase imaging (QPI) and other label-free imaging pipelines \cite{park2018qpi,liu2023aiqpi}. In practical systems, however, defocus spacing is often known only approximately because of calibration uncertainty, hardware drift, or acquisition constraints. This creates a coupled inverse problem: we must estimate both phase and effective defocus from intensity measurements, rather than solving phase recovery with a fixed, perfectly known defocus value.
+
+In this practical regime, training and model selection cannot rely on phase-truth supervision. Optimization must use intensity-domain consistency with the forward model, while scientific evaluation should still report phase quality when ground truth is available (e.g., in simulation benchmarks). This mismatch between \emph{optimization metric} and \emph{evaluation metric} is central: a method may fit intensity well but still produce suboptimal phase.
+
+Classical methods such as transport-of-intensity-equation (TIE) inversion and iterative diffraction algorithms are physically principled \cite{teague1985tie,gerchberg1972phase,fienup1982phase,shechtman2015phase}, but their performance can be sensitive to boundary handling, noise, and physical mismatch. Learning-based methods improve flexibility and representation power, yet can lose physical consistency without explicit forward-model coupling \cite{rivenson2018phase,li2022physicsenhanced,tu2025complex}. Prior studies typically analyze one factor at a time; fewer works provide a controlled benchmark that jointly studies defocus handling, optimization design, architecture choice, and stochastic sensitivity.
+
+This paper develops such a benchmark and organizes it around three questions:
+\begin{enumerate}
+\item Can intensity-domain optimization act as a reliable proxy for phase quality in joint phase-defocus estimation?
+\item Which design choices (observation plane setting, architecture, and loss formulation) most effectively recover high-quality phase-defocus pairs?
+\item How strongly do random seed and initial defocus affect stability and final performance?
+\end{enumerate}
+To answer these questions, we use an instance-specific physics-informed framework: TIE initialization, residual convolutional phase correction, and differentiable angular-spectrum propagation with jointly learned defocus scale. We evaluate a full \(2\times3\times4\) matrix over single-plane/dual-plane observations, three architectures (baseline U-Net, inversion-consistency U-Net, transformer-enhanced U-Net), and four loss families, with multi-seed and multi-initialization runs. We further include paired Gerchberg--Saxton (GS) post-refinement for matched non-GS/GS comparisons.
+
+The major contributions are:
+\begin{enumerate}
+\item \textbf{A benchmark protocol for approximate-defocus phase retrieval:} We provide a reproducible joint phase-defocus evaluation framework that reflects practical intensity-only optimization conditions.
+\item \textbf{A controlled comparative study across physical, objective, and model axes:} We quantify interactions among plane setting, architecture, and loss design under shared optimization and data conditions.
+\item \textbf{Robustness analysis with explicit sensitivity diagnostics:} We evaluate the effects of seed and initial defocus, and report robust statistics beyond single-run best values.
+\item \textbf{Metric-role clarification for practical selection:} We distinguish optimization-time intensity-domain criteria from phase-domain final evaluation and show when intensity metrics provide reliable guidance for phase quality.
+\end{enumerate}
+
+
+\section{Related Work}
+\subsection{Classical Phase Retrieval and TIE}
+Classical phase retrieval can be broadly divided into transport-equation inversion and iterative projection/optimization. TIE-based methods \cite{teague1985tie,teague1985transport,paganin1998tie,zuo2020tie} are attractive because they link through-focus intensity variation to phase and are efficient in weak-object regimes. However, practical performance is sensitive to boundary handling, low-frequency conditioning, defocus choice, and noise. Iterative methods such as Gerchberg--Saxton and Fienup variants \cite{gerchberg1972phase,fienup1982phase,shechtman2015phase} are physically grounded and flexible, but convergence quality depends strongly on constraints, initialization, and stopping policy; comparative studies report substantial algorithm-dependent behavior \cite{marchesini2007unified}. Convex/non-convex formulations (e.g., PhaseLift, Wirtinger Flow) provide important theoretical baselines \cite{candes2013phaselift,candes2015wirtinger}, while ptychographic schemes improve conditioning through measurement diversity \cite{maiden2009epie} at increased acquisition complexity.
+
+For this paper, the key takeaway from classical literature is that phase quality is tightly coupled to physical configuration, especially defocus and measurement diversity. This motivates benchmarking not only model design, but also how defocus is handled during optimization.
+
+\subsection{Quantitative Phase Imaging in Biomedicine}
+QPI is now widely used in label-free biomedical imaging, where reliable phase recovery is needed under practical constraints of speed, dose, and hardware simplicity \cite{park2018qpi}. Recent reviews emphasize persistent challenges from model mismatch, noise, and cross-system transfer \cite{liu2023aiqpi,miao2025cdi,huang2024holo_qpi_review}. These constraints favor methods that keep explicit physical consistency while remaining computationally tractable in deployment settings, including emerging endoscopic and compact-optics QPI systems \cite{moreno2024endoscope_dataset,shanker2024metalens_qpi}.
+
+In this context, assuming perfectly known defocus is often unrealistic. A benchmark that treats defocus as approximate---and studies its interaction with optimization choices---is therefore directly relevant to practice.
+
+\subsection{Learning-Based and Physics-Informed Methods}
+Learning-based phase retrieval has progressed from direct intensity-to-phase mappings \cite{sinha2017lensless,rivenson2018phase,cherukara2018realtime} to weak/self-supervised, Fourier-domain, and complex-valued variants \cite{li2022physicsenhanced,zhang2024fpr,dou2025cvnn_holography}. Related developments include untrained-network reconstruction \cite{wang2020untrained}, unpaired adversarial approaches \cite{zhang2021phasegan}, and AI-enabled coherent diffraction/ptychography pipelines \cite{cherukara2020ptychonn}. Across these directions, reviews consistently highlight a central tradeoff: purely data-driven speed and flexibility versus robustness under physical mismatch \cite{liu2023aiqpi,barbastathis2019dlci}.
+
+Physics-informed strategies reduce this gap by embedding the forward model into training \cite{raissi2019pinn,li2022physicsenhanced,yang2025selfsupervised_pinn}. Even so, three issues remain underexplored in a unified setting: (i) whether intensity-domain optimization reliably tracks phase quality, (ii) how loss/architecture/plane choices interact when defocus is learned rather than fixed, and (iii) how strongly outcomes depend on initialization and seed. In addition, GS-style post-refinement is often reported as an isolated gain, not as a paired, case-matched extension with robust statistics.
+
+\subsection{Benchmark-Oriented Positioning}
+Benchmark-oriented studies exist in adjacent optical tasks \cite{xu2025holo_sr_benchmark,orieux2025beamshape_benchmark}, and broader reviews report substantial protocol heterogeneity across datasets, losses, and metrics \cite{zeng2021dh_review}. Reproducibility-focused datasets and calibration studies have improved comparability in specific systems \cite{moreno2024endoscope_dataset,kwee2020qpi_benchmarking}, but usually without a unified factorial analysis of defocus treatment, architecture, and loss design under shared optimization policy.
+
+Our benchmark is positioned as a focused, controlled protocol for the instance-specific, physics-informed setting with approximate defocus. The aim is not to claim a universal benchmark for all phase retrieval, but to provide reproducible evidence on three practical questions: reliability of intensity-based selection for phase quality, comparative effectiveness of design choices, and sensitivity to initialization/seed. This positioning also motivates paired non-GS/GS reporting with robust statistics (best/mean/dispersion), rather than relying only on single-run peak values.
+
+\section{Proposed Method}
+\subsection{Problem Setup and Benchmark Objectives}
+Given measured defocused intensity image(s), we solve an instance-specific inverse problem: recover phase \(\phi\) while jointly estimating effective defocus spacing \(dz\) from an approximate prior \(dz_{\text{prior}}\). This setting reflects practical operation, where exact defocus spacing is not available and phase truth is unknown during optimization.
+
+The method section is designed to support three benchmark questions introduced in Section I:
+\begin{enumerate}
+\item whether intensity-domain optimization is a reliable proxy for phase quality;
+\item which combinations of physical setting, architecture, and loss produce the best phase-defocus recovery;
+\item how initialization and random seed affect robustness.
+\end{enumerate}
+
+Let \(\mathcal{F}_{\text{phys}}(\phi,dz)\) denote the differentiable forward model. We optimize network parameters \(\theta\) and defocus \(dz\) jointly:
+\begin{equation}
+(\theta^\star,dz^\star)=\arg\min_{\theta,dz}\ \mathcal L\!\left(\mathcal{F}_{\text{phys}}(\phi_\theta,dz),\,I^{\text{meas}}\right),
+\end{equation}
+with residual phase parameterization
+\begin{equation}
+\phi_\theta=\phi_0+\Delta\phi_\theta,
+\end{equation}
+where \(\phi_0\) is the TIE initialization and \(\Delta\phi_\theta\) is the learned correction.
+
+\subsection{Physics-Informed Forward Model and Observation Modes}
+Let \(A(x,y)\) be the amplitude prior. The object-plane complex field is
+\begin{equation}
+U_0(x,y)=\sqrt{A(x,y)}\,e^{j\phi(x,y)}.
+\end{equation}
+Propagation is modeled with angular spectrum and NA band-limiting:
+\begin{equation}
+U_z=\mathcal{F}^{-1}\!\left\{\mathcal{F}\{U_0\}\,H_z(f_x,f_y)\right\},\qquad \hat I_z=|U_z|^2.
+\end{equation}
+The transfer function is
+\begin{equation}
+\begin{aligned}
+H_z(f_x,f_y)=&\exp\!\Big(jkz\sqrt{\max\!\big(0,\,1-\lambda^2(f_x^2+f_y^2)\big)}\Big)\,\\
+&P_{\mathrm{NA}}(f_x,f_y),
+\end{aligned}
+\end{equation}
+where \(k=2\pi/\lambda\) and \(P_{\mathrm{NA}}\) is a circular pupil mask.
+
+The same differentiable forward model is used for all architecture and loss cases, so differences in final performance come from optimization/model design rather than changes in physical operator.
+This makes cross-case comparison physically controlled.
+
+We then evaluate two observation modes:
+\begin{itemize}
+\item \textbf{Single-plane (S):} one defocused measurement at \(+dz\),
+\begin{equation}
+\mathcal L_S=\|\hat I_{+dz}-I_{+dz}\|_2^2.
+\end{equation}
+\item \textbf{Dual-plane (D):} two measurements at \(\pm dz\),
+\begin{equation}
+\mathcal L_D=\|\hat I_{+dz}-I_{+dz}\|_2^2+\|\hat I_{-dz}-I_{-dz}\|_2^2.
+\end{equation}
+\end{itemize}
+Single-plane mode is computationally simpler but less constrained; dual-plane mode provides stronger physical constraints at the cost of tighter consistency requirements.
+This observation axis directly supports Question 2 by testing how measurement diversity affects phase-defocus recovery quality and robustness.
+
+\subsection{Residual Phase Architectures}
+All architectures output one residual phase map \(\Delta\phi_\theta\) and share the same physics model.
+Importantly, this work contributes two developed variants---\textbf{IN} and \textbf{TE}---on top of a common baseline \textbf{BN}, enabling controlled architectural ablation under identical physical constraints.
+
+\textbf{BN (baseline U-Net).}
+BN uses a compact encoder--decoder with skip connections and reflection-padded convolutions (\texttt{UNetArbitrary}).
+The encoder progressively expands channels with \(3\times3\) convolutions, and the decoder upsamples and fuses features through skip links.
+The final \(1\times1\) projection outputs the residual phase.
+Its main advantage is stable optimization with low implementation complexity.
+Its main limitation is weaker explicit long-range dependency modeling.
+
+\textbf{IN (inversion-consistency U-Net, proposed).}
+IN keeps the BN backbone and adds an inversion-consistency regularizer during training.
+Let \(x\) be input intensity, \(g(\cdot)\) be intensity inversion (max--min swap), and \(f_\theta\) be the network:
+\begin{equation}
+\mathcal L_{inv}=\|f_\theta(x)-g(f_\theta(g(x)))\|_2^2.
+\end{equation}
+This term penalizes inconsistency under inversion and is intended to improve robustness to contrast-induced ambiguities.
+The expected advantage is improved stability across seeds/initializations by enforcing a symmetry-based prior.
+A potential tradeoff is that additional regularization can restrict flexibility in some peak-accuracy cases.
+
+\textbf{TE (transformer-enhanced U-Net, proposed).}
+TE adds a lightweight token-mixing front-end before the U-Net decoder: patch embedding, multi-head self-attention blocks, and projection back to 2D features.
+This targets long-range context modeling before local residual reconstruction.
+Default TE parameters are
+\((\texttt{t\_embed},\texttt{t\_heads},\texttt{t\_ff},\texttt{t\_depth},\texttt{t\_patch})=(32,4,64,2,32)\).
+The expected advantage is stronger global-structure representation.
+Potential disadvantages are increased optimization sensitivity and extra computational overhead compared with BN.
+
+Practical guidance from this design is:
+BN is a strong low-complexity reference, IN targets robustness via physics-consistent regularization, and TE targets global-context fidelity when long-range structure is critical.
+This architecture axis is a major contribution of this paper and directly addresses Question 2.
+
+\subsection{Loss Families}
+For measured intensity \(I\) and prediction \(\hat I\), we define
+\begin{equation}
+\mathcal L_{data}=\|\hat I-I\|_2^2,\qquad
+\mathcal L_{norm}=\|z(\hat I)-z(I)\|_2^2,
+\end{equation}
+where \(z(\cdot)\) is z-score normalization.
+The phase smoothness term is
+\begin{equation}
+\mathcal L_{tv}=\mathrm{TV}(\phi).
+\end{equation}
+The tested loss families are
+\begin{equation}
+\begin{aligned}
+\text{Dt}:&\ \mathcal L_{data},\qquad
+\text{Nm}: \ \mathcal L_{norm},\\
+\text{Tv}:&\ \mathcal L_{data}+\lambda_{tv}\mathcal L_{tv},\qquad
+\text{Hy}: \ \mathcal L_{data}+\alpha\mathcal L_{norm}.
+\end{aligned}
+\end{equation}
+For dual-plane cases, corresponding plane terms are summed.
+This axis completes the Question-2 design space.
+
+\subsection{Joint Defocus Parameterization and Optimization}
+Joint optimization in this setting is challenging because phase-network parameters \(\theta\) and defocus \(dz\) are updated from the same intensity-domain signal but have very different roles and dimensionalities.
+\(\theta\) controls high-dimensional spatial phase structure, while \(dz\) is a low-dimensional physical parameter controlling propagation consistency.
+As a result, naive joint learning can suffer from two failure modes:
+\begin{itemize}
+\item \textbf{Compensation effect:} phase residuals absorb defocus mismatch when \(dz\) is fixed or weakly updated.
+\item \textbf{Gradient imbalance:} raw \(dz\)-gradients are often weak/noisy relative to \(\theta\)-gradients, causing stagnation or biased drift.
+\end{itemize}
+Simpler alternatives are therefore limited in our practical approximate-defocus setting:
+fixed-\(dz\) assumes exact calibration, external \(dz\) scanning is expensive and decoupled from network adaptation, and raw-\(\mathcal L_{data}\) \(dz\)-updates are unstable across training stages.
+
+To address this, we parameterize defocus as a bounded scale relative to the approximate prior:
+\begin{equation}
+dz=dz_{\text{prior}}\cdot s,\qquad
+s=s_{\min}+(s_{\max}-s_{\min})\sigma(u),
+\end{equation}
+where \(u\) is unconstrained and \(\sigma(\cdot)\) is sigmoid.
+This form keeps \(dz\) physically plausible and prevents boundary-violating jumps.
+An optional anchor regularizer is
+\begin{equation}
+\mathcal L_{dz\_prior}=\lambda_{dz}(s-s_0)^2.
+\end{equation}
+
+The CNN branch is trained with
+\begin{equation}
+\mathcal L_{train}(\theta,s)=\mathcal L_{family}+\lambda_{inv}\mathcal L_{inv}+\mathcal L_{dz\_prior}.
+\end{equation}
+For the defocus branch, we do not directly use raw \(\mathcal L_{data}\). Instead, we use a stabilized objective:
+\begin{equation}
+\mathcal L_{dz\text{-obj}}=\frac{\mathcal L_{data}}{\mathrm{EMA}(\mathcal L_{data})+\epsilon}+\lambda_{dz}(s-s_0)^2,
+\end{equation}
+where \(\mathrm{EMA}(\mathcal L_{data})\) is the exponential moving average of \(\mathcal L_{data}\).
+The normalized ratio provides a relative loss signal, reducing sensitivity to absolute loss-scale changes during training.
+We further apply gradient scaling and clipping on the \(u\)-branch for numerical stability.
+
+Per epoch:
+\begin{align}
+\theta_{t+1}&=\theta_t-\eta_\theta\nabla_\theta \mathcal L_{train},\\
+u_{t+1}&=u_t-\eta_u\,\mathrm{clip}\!\left(\gamma\nabla_u \mathcal L_{dz\text{-obj}}\right).
+\end{align}
+
+This remains one coupled loop, but with a dedicated stabilized learning signal for the physical parameter branch.
+Compared with fixed-\(dz\), scan-based, or raw-gradient alternatives, this design enables practical co-adaptation of phase and defocus under approximate-defocus conditions.
+It is the core mechanism used to answer Question 1.
+
+\subsection{Selection Metric vs Final Evaluation Metric}
+We explicitly separate metric roles:
+\begin{itemize}
+\item \textbf{Optimization/selection metric (practical):} intensity-domain objective, used to select checkpoints within each run because phase truth is unavailable in deployment.
+\item \textbf{Final evaluation metric (scientific):} phase-domain quality against ground truth (Phase RMSE and SSIM), reported only in benchmark analysis.
+\end{itemize}
+
+Concretely, checkpoint selection uses
+\begin{equation}
+\mathcal L_{\text{sel}}=\mathcal L_{data},
+\end{equation}
+while final phase quality is
+\begin{equation}
+\mathcal E_{\phi}=\mathrm{RMSE}(\hat\phi,\phi^\star).
+\end{equation}
+We also report final intensity fit as Intensity RMSE.
+
+This dual-metric design is essential for Question 1: it tests whether intensity-based selection can reliably rank phase quality, rather than assuming equivalence.
+
+\subsection{Case Space, Naming, and Protocol}
+The full case grid is
+\begin{equation}
+\mathcal M=\{S,D\}\times\{BN,IN,TE\}\times\{Dt,Nm,Tv,Hy\},
+\end{equation}
+yielding 24 cases with shared optimization policy.
+To address Question 3 (sensitivity), each case is evaluated across multiple seeds and multiple initial defocus scales.
+
+\begin{table}[t]
+\centering
+\caption{Compact naming used in tables/figures.}
+\label{tab:case_defs}
+\begin{tabular}{p{0.16\linewidth}p{0.78\linewidth}}
+\toprule
+ID & Description \\
+\midrule
+\textbf{S/D} & Single-plane / dual-plane physical setting. \\
+\textbf{BN} & Baseline U-Net architecture. \\
+\textbf{IN} & Proposed inversion-consistency U-Net (BN + inversion consistency term). \\
+\textbf{TE} & Proposed transformer-enhanced U-Net (transformer front-end + BN head). \\
+\textbf{Dt/Nm/Tv/Hy} & Data / Norm / TV / Hybrid loss family. \\
+\textbf{Case ID} & \texttt{S|D-Arch-Loss}, e.g., \texttt{D-IN-Hy}. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Algorithm Summary}
+For each case and seed:
+\begin{enumerate}
+\item Load measurements and approximate prior $dz_{\text{prior}}$.
+\item Build TIE prior $\phi_0$ and initialize BN/IN/TE model.
+\item Initialize bounded defocus scale $s$ from selected initial scale.
+\item Jointly optimize $\theta$ and $dz$ for the configured epoch budget.
+\item Select run checkpoint by minimum intensity-domain selection metric \(\mathcal L_{\text{sel}}\).
+\item Optionally apply GS post-refinement.
+\item Save final phase, final $dz$, and report phase-domain evaluation metrics (\(\mathcal E_{\phi}\), SSIM) plus intensity metrics for benchmark analysis.
+\end{enumerate}
+An optional GS stage is executed as a post-refinement extension under paired non-GS/GS matching.
+This section defines the method-level design; the next section reports empirical outcomes under this protocol.
+\section{Experiments}
+\subsection{Experimental Setup and Protocol}
+This section is organized to answer the three benchmark questions in order:
+\textbf{Q1)} can intensity-domain optimization reliably proxy phase quality,
+\textbf{Q2)} which Plane\(\times\)Architecture\(\times\)Loss combinations are best,
+and \textbf{Q3)} how sensitive results are to initialization and random seed.
+
+We evaluate the learnable-defocus setting where defocus spacing is only approximately known and is jointly optimized with phase.
+The core benchmark is a full factorial design:
+\begin{equation}
+\{S,D\}\times\{BN,IN,TE\}\times\{Dt,Nm,Tv,Hy\}=24\ \text{cases}.
+\end{equation}
+Each case is executed with 5 random seeds and 5 initial defocus scales (\(0.70,0.85,1.00,1.15,1.30\)) for 200 epochs:
+\begin{equation}
+24\times 5\times 5 = 600\ \text{runs}.
+\end{equation}
+We run paired non-GS and GS evaluations under matched \((\text{case},\text{seed},\text{initial scale})\) settings for fair post-refinement comparison.
+This protocol isolates design effects (Question 2) while explicitly exposing stochastic and initialization sensitivity (Question 3).
+
+\subsection{Computing Platform}
+Experiments were performed on an on-premises University at Albany DGX cluster under SLURM.
+The cluster contains 24 nodes with 8 NVIDIA A100 GPUs per node (192 GPUs total), with platform policy limiting jobs to at most 8 GPUs and 7-day runtime.
+All runs in this paper used one GPU per job inside a TensorFlow containerized environment.
+Detailed hardware/software configuration is summarized in Table~\ref{tab:platform}.
+
+\begin{table}[t]
+\centering
+\caption{Platform and software configuration used in experiments.}
+\label{tab:platform}
+\begin{tabular}{p{0.33\linewidth}p{0.60\linewidth}}
+\toprule
+Item & Value \\
+\midrule
+Institution / scheduler & University at Albany, SLURM \\
+Cluster overview & 24 DGX nodes, 8 A100 GPUs/node (192 A100 GPUs total) \\
+Platform limits & Max 8 GPUs per job; max job runtime 7 days \\
+Node / OS & Any allocated DGX node, Ubuntu 22.04.4 LTS, Linux 5.15 \\
+CPU & 2$\times$ AMD EPYC 7742 (256 logical CPUs total reported by node) \\
+System memory & 2.0 TiB total \\
+GPU allocation & 1 GPU requested and visible (\texttt{CUDA\_VISIBLE\_DEVICES=0}) \\
+GPU model & NVIDIA A100-SXM4-80GB (80 GB HBM) \\
+GPU driver & 570.172.08 \\
+Python & 3.10.12 \\
+TensorFlow & 2.16.1 (CUDA build, CUDA 12.6, cuDNN 9) \\
+Key packages & NumPy 1.26.4, pandas 2.3.3, matplotlib 3.10.6, scikit-image 0.25.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Data Regime, Selection, and Evaluation}
+The study is instance-specific: one measured sample is reconstructed per run, and phase ground truth is reserved for final benchmark evaluation only.
+During optimization, checkpoint selection uses intensity-domain criteria (practical regime).
+After selection, methods are ranked by phase-domain quality (Phase RMSE, SSIM), and we also report final Intensity RMSE for physics-fit analysis.
+This dual-metric protocol is necessary to test Question 1 rigorously:
+whether intensity-based selection can support scientifically meaningful phase comparison.
+
+\subsection{Main Benchmark Results (Non-GS): Quantitative and Qualitative}
+Table~\ref{tab:duallearn_main} summarizes all 24 non-GS cases at each case's selected initial \(dz\) setting (chosen by minimum mean RMSE over seeds).
+Across the full 600-run matrix, run-level phase RMSE spans a wide range (mean 0.24597, median 0.18055, minimum 0.05208, maximum 1.06270), indicating that model quality is strongly configuration dependent.
+
+The top of Table~\ref{tab:duallearn_main} shows a clear high-performing cluster.
+By case-level \emph{mean} RMSE, \textbf{S-IN-Nm} is best (0.06661), followed by S-IN-Hy (0.07671), D-TE-Hy (0.09412), and D-BN-Dt (0.10446).
+Relative to the baseline S-BN-Dt mean (0.11067), S-IN-Nm improves mean RMSE by 39.81\%.
+At best-run level, several cases achieve similarly low minima (\(\approx 0.055\)--0.060), but their robustness differs substantially.
+
+A key result from Table~\ref{tab:duallearn_main} is the separation between \emph{peak} and \emph{robust} performance.
+For example, S-IN-Dt and S-IN-Hy have very strong best RMSE values, but larger standard deviation than S-IN-Nm.
+S-IN-Nm combines low mean RMSE, low std (0.01041), and low IQR (0.01588), making it the most stable top-tier configuration.
+This is why our benchmark prioritizes robust statistics (mean/std/median/IQR and catastrophic count) together with best-run values, rather than using single best points alone.
+
+Table~\ref{tab:duallearn_main} also shows that learned defocus behavior is case dependent.
+Top cases converge to different final \(dz\) values from different initializations (e.g., 0.85\(\rightarrow\)1.005 for S-IN-Hy, 1.30\(\rightarrow\)1.087 for S-IN-Dt, 0.85\(\rightarrow\)0.703 for S-TE-Nm), while poor Tv cases often stay near boundary-like scales and exhibit high error.
+Therefore, fixed-defocus assumptions are insufficient for fair comparison in this setting; joint optimization and per-case robust ranking are both required.
+
+To complement numeric ranking, Fig.~\ref{fig:duallearn_qual_main} gives a direct visual comparison of \emph{truth vs baseline vs best case} for both phase and intensity.
+The baseline uses fixed-defocus S-BN-Dt (\(dz\) scale \(=1.0\)); the best case uses the top learnable-defocus configuration.
+This figure provides qualitative confirmation of Table~\ref{tab:duallearn_main}: the best learnable-defocus case recovers sharper phase boundaries and better forward intensity agreement than the baseline.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig/qual_notebook_baseline_vs_best_learnable_latest.png}
+\caption{Truth vs baseline vs best-case qualitative comparison. Top row: phase maps. Bottom row: measured and forward-predicted intensities at $+dz$. Baseline is S-BN-Dt with fixed $dz$ scale$=1.0$; best case is current learnable-$dz$ result.}
+\label{fig:duallearn_qual_main}
+\end{figure*}
+
+\begin{table*}[!t]
+\centering
+\caption{Current learnable-$dz$ results (24 cases $\times$ 5 init scales $\times$ 5 seeds), sorted by best phase RMSE. For each case, rows are evaluated at the selected initial $dz$ scale (chosen by lowest mean RMSE across seeds), and ``Best'' columns come from the single best seed-run within that selected init setting. Cat. counts seeds with RMSE $>0.3$. Percentage columns are computed from best-run values versus the S-BN-Dt best-run reference.}
+\label{tab:duallearn_main}
+\scriptsize
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lcccccccccccc}
+\toprule
+Case & Best RMSE $\downarrow$ & $dz$ opt. (init$\rightarrow$final) & Best $dz$ ($\mu$m) & Best SSIM $\uparrow$ & RMSE mean $\downarrow$ & RMSE std $\downarrow$ & RMSE median $\downarrow$ & RMSE IQR $\downarrow$ & SSIM mean $\uparrow$ & Cat. & Best RMSE (\%) $\uparrow$ & Best SSIM (\%) $\uparrow$ \\
+\midrule
+S-IN-Dt & 0.05541 & 1.30\,$\to$\,1.08686 & 13.58575 & 0.64463 & 0.11923 & 0.05478 & 0.13141 & 0.08863 & 0.25873 & 0 & 47.59 & 302.61 \\
+S-IN-Nm & 0.05676 & 1.00\,$\to$\,1.00573 & 12.57167 & 0.89958 & 0.06661 & 0.01041 & 0.06518 & 0.01588 & 0.44442 & 0 & 46.31 & 461.84 \\
+S-IN-Hy & 0.05728 & 0.85\,$\to$\,1.00532 & 12.56647 & 0.45713 & 0.07671 & 0.03534 & 0.05964 & 0.01102 & 0.46024 & 0 & 45.82 & 185.51 \\
+S-BN-Hy & 0.05915 & 0.85\,$\to$\,1.00238 & 12.52975 & 0.24168 & 0.11282 & 0.03400 & 0.11660 & 0.03226 & 0.17389 & 0 & 44.05 & 50.95 \\
+D-IN-Hy & 0.06666 & 1.30\,$\to$\,1.06242 & 13.28019 & 0.46011 & 0.10777 & 0.06293 & 0.08541 & 0.01464 & 0.27993 & 0 & 36.94 & 187.37 \\
+D-IN-Nm & 0.07189 & 1.15\,$\to$\,0.99238 & 12.40473 & 0.79187 & 0.13641 & 0.04736 & 0.13837 & 0.06686 & 0.27736 & 0 & 32.00 & 394.57 \\
+S-TE-Nm & 0.07871 & 0.70\,$\to$\,0.70384 & 8.79803 & 0.26281 & 0.12142 & 0.03363 & 0.12339 & 0.04821 & 0.17254 & 0 & 25.54 & 64.14 \\
+D-TE-Hy & 0.08360 & 0.85\,$\to$\,0.99253 & 12.40664 & 0.17067 & 0.09412 & 0.01155 & 0.09185 & 0.00768 & 0.17067 & 0 & 20.92 & 6.59 \\
+D-BN-Dt & 0.08919 & 1.00\,$\to$\,0.99918 & 12.48975 & 0.16224 & 0.10446 & 0.01400 & 0.09868 & 0.02036 & 0.15676 & 0 & 15.63 & 1.33 \\
+D-IN-Dt & 0.09075 & 1.30\,$\to$\,1.06370 & 13.29621 & 0.18394 & 0.12067 & 0.03098 & 0.10900 & 0.02719 & 0.15391 & 0 & 14.16 & 14.88 \\
+D-BN-Nm & 0.09304 & 1.30\,$\to$\,1.27125 & 15.89057 & 0.16517 & 0.12072 & 0.01725 & 0.12357 & 0.01012 & 0.14757 & 0 & 11.99 & 3.16 \\
+D-TE-Nm & 0.09305 & 0.85\,$\to$\,0.97592 & 12.19902 & 0.16105 & 0.14020 & 0.07142 & 0.12149 & 0.02971 & 0.15430 & 0 & 11.98 & 0.59 \\
+D-BN-Hy & 0.09471 & 1.15\,$\to$\,1.00172 & 12.52145 & 0.16102 & 0.11603 & 0.01618 & 0.11904 & 0.02247 & 0.15362 & 0 & 10.41 & 0.57 \\
+S-TE-Hy & 0.09776 & 0.85\,$\to$\,0.98035 & 12.25434 & 0.15640 & 0.13173 & 0.03850 & 0.13090 & 0.02759 & 0.14734 & 0 & 7.53 & -2.32 \\
+D-TE-Dt & 0.09840 & 1.00\,$\to$\,0.99840 & 12.47999 & 0.15914 & 0.10901 & 0.01015 & 0.11169 & 0.01417 & 0.15471 & 0 & 6.92 & -0.61 \\
+S-BN-Nm & 0.10213 & 0.85\,$\to$\,1.01506 & 12.68820 & 0.16338 & 0.12311 & 0.01809 & 0.12858 & 0.02956 & 0.15574 & 0 & 3.40 & 2.04 \\
+S-BN-Dt & 0.10572 & 0.85\,$\to$\,0.98422 & 12.30277 & 0.16011 & 0.11067 & 0.00668 & 0.10959 & 0.00376 & 0.15574 & 0 & 0.00 & 0.00 \\
+S-TE-Dt & 0.10854 & 1.00\,$\to$\,0.99743 & 12.46792 & 0.15678 & 0.12283 & 0.01119 & 0.12805 & 0.01854 & 0.14519 & 0 & -2.67 & -2.08 \\
+D-IN-Tv & 0.23043 & 1.30\,$\to$\,1.30000 & 16.24998 & 0.13471 & 0.46368 & 0.14392 & 0.47423 & 0.04779 & 0.12783 & 4 & -117.96 & -15.86 \\
+S-IN-Tv & 0.23866 & 1.30\,$\to$\,1.30000 & 16.24998 & 0.13293 & 0.40039 & 0.11047 & 0.41426 & 0.14213 & 0.12835 & 4 & -125.75 & -16.98 \\
+D-BN-Tv & 0.26758 & 1.30\,$\to$\,1.30000 & 16.24998 & 0.82185 & 0.29794 & 0.01792 & 0.30351 & 0.01059 & 0.53701 & 3 & -153.11 & 413.29 \\
+S-BN-Tv & 0.29335 & 1.00\,$\to$\,0.94081 & 11.76010 & 0.83132 & 0.30142 & 0.00666 & 0.30088 & 0.00792 & 0.68274 & 3 & -177.49 & 419.21 \\
+S-TE-Tv & 0.30220 & 1.15\,$\to$\,1.14270 & 14.28372 & 0.13362 & 0.60551 & 0.19120 & 0.72467 & 0.20301 & 0.04706 & 5 & -185.85 & -16.54 \\
+D-TE-Tv & 0.35612 & 1.15\,$\to$\,1.11017 & 13.87712 & 0.02697 & 0.50040 & 0.15952 & 0.43041 & 0.18252 & 0.16459 & 5 & -236.86 & -83.16 \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
+
+\subsection{GS Post-Refinement Results}
+To test whether iterative refinement remains beneficial after joint learning, we apply GS as a post-step and compare paired runs at matched case/seed/initial-scale.
+Over the full paired set (600 non-GS vs 600 GS), GS improves RMSE in \(329/600\) runs (54.8\%) and improves SSIM in \(289/600\) runs (48.2\%).
+At distribution level, GS lowers mean RMSE from 0.24597 to 0.23792 and median RMSE from 0.18055 to 0.16816 (6.86\% median reduction), while mean SSIM decreases from 0.20430 to 0.18986.
+
+For peak error, GS gives a strong gain:
+the best non-GS run is \textbf{D-IN-Dt} (RMSE 0.05208), whereas the best GS run is \textbf{S-IN-Nm} (RMSE 0.03788), a 27.28\% reduction.
+At case level, GS improves best RMSE in 18/24 cases and mean RMSE in 18/24 cases, but improves best SSIM in 10/24 and mean SSIM in 6/24 cases.
+Thus GS is effective for peak/median RMSE reduction, but its SSIM benefit is case dependent.
+
+Axis-wise trends are consistent with Table~\ref{tab:duallearn_gs_24}:
+\begin{itemize}
+\item \textbf{Loss-family effect:} Dt benefits most from GS (about 11.07\% mean-RMSE improvement), Hy shows moderate gain (about 4.07\%), and Nm is mixed.
+\item \textbf{Physical setting effect:} single-plane settings gain more in mean RMSE than dual-plane settings.
+\item \textbf{Robustness caveat:} several cases show strong best-run improvement but weaker mean stability, so both peak and robust summaries are necessary.
+\end{itemize}
+
+\begin{table*}[!t]
+\centering
+\caption{GS results for all 24 cases (ranked by GS best RMSE). Percentage columns are relative to the corresponding non-GS case: RMSE improvement \(=(\text{nonGS}-\text{GS})/\text{nonGS}\times 100\), SSIM improvement \(=(\text{GS}-\text{nonGS})/\text{nonGS}\times 100\).}
+\label{tab:duallearn_gs_24}
+\scriptsize
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lcccccccccc}
+\toprule
+Case & GS RMSE$_{best}\downarrow$ & GS RMSE$_{mean}\downarrow$ & GS RMSE$_{std}\downarrow$ & GS SSIM$_{best}\uparrow$ & GS SSIM$_{mean}\uparrow$ & GS SSIM$_{std}\downarrow$ & RMSE$_{best}$ (\%)$\uparrow$ & RMSE$_{mean}$ (\%)$\uparrow$ & SSIM$_{best}$ (\%)$\uparrow$ & SSIM$_{mean}$ (\%)$\uparrow$ \\
+\midrule
+S-IN-Nm & 0.03788 & 0.24305 & 0.45719 & 0.86247 & 0.21684 & 0.19939 & 27.55 & -47.90 & -4.13 & -4.35 \\
+S-IN-Dt & 0.03982 & 0.11860 & 0.06086 & 0.69079 & 0.24309 & 0.18628 & 28.14 & 38.14 & 7.16 & 50.61 \\
+S-IN-Hy & 0.04403 & 0.16750 & 0.09570 & 0.81179 & 0.22958 & 0.20273 & 23.13 & 10.06 & -14.37 & -9.92 \\
+S-BN-Dt & 0.04884 & 0.14218 & 0.04304 & 0.61800 & 0.15655 & 0.09887 & 51.15 & 7.72 & 175.85 & 10.03 \\
+D-TE-Dt & 0.05054 & 0.15808 & 0.06091 & 0.24951 & 0.13929 & 0.04201 & 48.63 & 3.33 & -39.06 & -12.90 \\
+S-TE-Nm & 0.05117 & 0.19442 & 0.10319 & 0.29916 & 0.11970 & 0.06753 & 34.99 & -8.13 & 13.83 & -19.68 \\
+D-IN-Dt & 0.05164 & 0.15095 & 0.08631 & 0.92054 & 0.24600 & 0.24096 & 0.84 & 5.31 & 64.12 & 50.76 \\
+D-IN-Hy & 0.05621 & 0.17448 & 0.07791 & 0.78401 & 0.18309 & 0.13358 & -0.66 & 4.46 & -17.56 & -28.86 \\
+D-IN-Nm & 0.05999 & 0.20989 & 0.10213 & 0.81477 & 0.18238 & 0.14675 & 15.29 & -5.44 & -10.15 & -9.21 \\
+S-BN-Nm & 0.06940 & 0.13162 & 0.03892 & 0.67752 & 0.17986 & 0.13798 & 24.81 & 23.26 & 141.38 & 21.25 \\
+D-TE-Nm & 0.07901 & 0.16015 & 0.05654 & 0.63136 & 0.16465 & 0.10722 & 6.52 & 10.86 & 32.17 & 15.20 \\
+S-TE-Hy & 0.08117 & 0.17180 & 0.06939 & 0.20044 & 0.12740 & 0.04036 & 16.46 & 5.58 & -10.40 & -2.39 \\
+D-TE-Hy & 0.08217 & 0.16502 & 0.06380 & 0.25631 & 0.14231 & 0.04752 & -27.79 & 0.50 & -0.80 & -2.72 \\
+D-BN-Nm & 0.08981 & 0.14747 & 0.03086 & 0.17792 & 0.13959 & 0.02917 & 3.48 & -0.21 & -1.70 & -2.02 \\
+D-BN-Hy & 0.09282 & 0.15921 & 0.04346 & 0.19045 & 0.14086 & 0.03070 & 1.85 & -5.66 & 11.90 & -0.75 \\
+S-BN-Hy & 0.09430 & 0.12836 & 0.02694 & 0.17471 & 0.14593 & 0.02326 & -59.42 & 8.32 & -65.36 & -9.91 \\
+S-TE-Dt & 0.09599 & 0.16944 & 0.05806 & 0.18823 & 0.12865 & 0.03405 & -9.67 & 4.16 & -10.38 & -5.90 \\
+D-BN-Dt & 0.10397 & 0.16966 & 0.04281 & 0.16809 & 0.13141 & 0.03224 & -16.57 & 3.92 & 3.60 & 2.94 \\
+S-IN-Tv & 0.11027 & 0.47111 & 0.13202 & 0.13977 & 0.11252 & 0.01631 & 53.79 & 10.37 & 5.15 & -10.24 \\
+S-TE-Tv & 0.17075 & 0.59742 & 0.17559 & 0.57115 & 0.18890 & 0.20055 & 39.76 & 7.49 & -22.18 & -9.90 \\
+D-TE-Tv & 0.21524 & 0.59776 & 0.25300 & 0.54144 & 0.22117 & 0.16694 & 34.49 & -7.96 & -17.71 & -6.23 \\
+D-IN-Tv & 0.22471 & 0.48260 & 0.11773 & 0.14716 & 0.10393 & 0.01625 & 2.48 & 1.82 & 9.24 & -18.11 \\
+D-BN-Tv & 0.25143 & 0.29322 & 0.01600 & 0.63724 & 0.47228 & 0.14722 & -5.57 & 4.51 & -26.66 & -27.26 \\
+S-BN-Tv & 0.25522 & 0.30599 & 0.01955 & 0.70731 & 0.44059 & 0.18450 & 12.16 & 0.88 & -16.94 & -21.55 \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
+
+\subsection{Ablation and Robustness Analysis}
+This subsection analyzes robustness along three axes: loss formulation, random seed/initial-defocus sensitivity, and GS refinement consistency.
+
+\textbf{Loss-family ablation (global 600-run view).}
+From the complete non-GS matrix, average phase RMSE by loss family is:
+Dt \(=0.17035\), Hy \(=0.16789\), Nm \(=0.17359\), Tv \(=0.47207\).
+Thus, Dt/Hy/Nm are close in central tendency, while Tv is much less stable in this benchmark.
+This is also reflected by catastrophic-run frequency (phase RMSE \(>0.3\)):
+non-GS has \(163/600\) catastrophic runs, and GS reduces this to \(143/600\), indicating refinement helps suppress extreme failures but does not remove them.
+
+\textbf{Seed and initialization sensitivity (Figure~\ref{fig:duallearn_seed_init_effect} case study).}
+Figure~\ref{fig:duallearn_seed_init_effect} shows that even for one fixed case, changing seed and initial \(dz\) scale can produce large spread.
+For the selected case S-IN-Hy, non-GS performance varies strongly with initial scale:
+at init \(0.85\), mean RMSE is \(0.07670\) (best \(0.05730\));
+at init \(0.70\), mean RMSE degrades to \(0.45150\).
+This demonstrates that peak results can be driven by favorable initialization, while robust comparison requires distribution-aware metrics (mean/median/std and catastrophic counts).
+Therefore, our ranking protocol reports both best-run and mean-run values instead of relying on a single lucky seed.
+
+\textbf{GS robustness effect (paired non-GS vs GS).}
+Using 600 matched pairs (same case, seed, and initial scale), GS improves RMSE in \(329/600\) runs (54.8\%) and SSIM in \(289/600\) runs (48.2\%).
+At case level, GS improves best RMSE in \(18/24\) cases and mean RMSE in \(18/24\) cases, but improves best SSIM in only \(10/24\) and mean SSIM in \(6/24\) (Table~\ref{tab:duallearn_gs_24}).
+Distributionally, GS reduces median RMSE from \(0.18055\) to \(0.16816\) (6.86\% reduction), confirming consistent peak/median RMSE benefit, while structural-similarity gains remain case dependent.
+
+Overall, the ablation shows that robust method choice cannot be made from one metric or one seed.
+The benchmark evidence supports a two-level decision rule: first optimize with intensity-domain objectives for physics consistency, then rank final methods by phase-domain robust statistics.
+
+\subsection{Intensity-Phase Correlation Analysis}
+To directly answer whether a smaller final intensity mismatch implies a smaller phase error, we analyze only the final metric pair:
+`physics\_rmse\_full` (intensity mismatch) versus `phase\_rmse\_full` (phase error).
+Using the latest full learnable-\(dz\) matrices (non-GS: 600 runs; GS: 600 matched runs), we quantify this relationship at global level and by run-quality bins.
+
+Figure~\ref{fig:duallearn_physics_phase_scatter} visualizes the direct final physics-fit relationship for both non-GS and GS.
+The positive trend is clear in both sets.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/duallearn_physics_phase_scatter.png}
+\caption{Scatter comparison between final intensity-fit error (`physics\_rmse\_full`) and phase error (`phase\_rmse\_full`) for the latest learnable-\(dz\) runs. Left: non-GS (600 runs). Right: GS (600 runs).}
+\label{fig:duallearn_physics_phase_scatter}
+\end{figure}
+
+For the direct question of whether \emph{small final intensity difference} implies \emph{small phase difference}, the answer is more positive.
+Globally, the correlation between final intensity-fit error (`physics\_rmse\_full`) and phase RMSE is strong:
+non-GS Pearson/Spearman \(=0.74917/0.61290\), GS \(=0.76409/0.64204\).
+Thus, for the same final prediction, intensity-fit quality and phase quality are strongly related.
+
+\begin{table}[t]
+\centering
+\caption{Direct intensity-phase relationship using only `physics\_rmse\_full` vs `phase\_rmse\_full`. Run bins are formed by ranking all 600 runs by phase RMSE in each set, then splitting into top 30\% / middle 40\% / bottom 30\% (180/240/180 runs). Note that global correlation is computed on all runs and is not the average of within-bin correlations.}
+\label{tab:duallearn_physics_phase_corr}
+\scriptsize
+\begin{tabular}{lcc}
+\toprule
+Group & Pearson & Spearman \\
+\midrule
+Global non-GS (600 runs) & 0.74917 & 0.61290 \\
+Global GS (600 runs) & 0.76409 & 0.64204 \\
+Top 30\% runs, non-GS & -0.03142 & -0.09258 \\
+Middle 40\% runs, non-GS & 0.20406 & 0.15890 \\
+Bottom 30\% runs, non-GS & 0.47465 & 0.21045 \\
+Top 30\% runs, GS & 0.10174 & 0.07989 \\
+Middle 40\% runs, GS & 0.33983 & 0.33111 \\
+Bottom 30\% runs, GS & 0.66790 & 0.40745 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Importantly, there is no contradiction between high global correlation and lower within-bin correlations.
+The global \(r\) contains both \emph{within-bin} association and \emph{between-bin} mean-shift effects.
+In our data, a large part of the global physics-phase correlation comes from between-bin trend (top \(\rightarrow\) middle \(\rightarrow\) bottom bins have increasing means in both intensity-fit error and phase RMSE), while within-bin correlation is weaker in high-quality bins and stronger in low-quality bins.
+Therefore, Table~\ref{tab:duallearn_physics_phase_corr} is interpreted as:
+\begin{itemize}
+\item global rows: overall monotonic coupling across the full performance range;
+\item bin rows: local coupling strength after conditioning on quality regime.
+\end{itemize}
+
+\subsection{Training Dynamics and Qualitative Evidence}
+Beyond final-rank tables, the complete 600-run non-GS and 600-run GS matrices provide additional optimization-process evidence.
+First, with the current fixed-epoch protocol, all runs complete 200 epochs, so dynamic behavior is reflected in trajectory shape rather than stop time.
+Second, learned-$dz$ updates are non-trivial but bounded: in non-GS, the mean absolute shift \(|dz_{\mathrm{final}}-dz_{\mathrm{init}}|\) is \(0.08133\) (median \(0.05728\), max \(0.37809\)); in GS runs the values are similar (\(0.08166/0.06003/0.34839\)).
+Thus, joint optimization typically performs moderate defocus correction rather than extreme drift.
+
+Fig.~\ref{fig:duallearn_iter_all} uses a fixed-seed, multi-initialization view of the selected case (five initial \(dz\) scales under the same seed) to isolate initialization effects from seed effects.
+It shows a two-stage pattern:
+\begin{itemize}
+\item \textbf{Rapid correction stage (early/mid epochs):} phase RMSE and intensity error drop quickly while \(dz\) moves toward a stable region.
+\item \textbf{Plateau stage (late epochs):} both errors flatten and \(dz\) changes become small, indicating practical convergence of the joint objective.
+\end{itemize}
+Comparing the five curves under the same seed makes the initialization sensitivity explicit: different initial \(dz\) values can follow different trajectories and settle at different quality levels even when stochastic seed variation is controlled.
+This trajectory-level behavior is consistent with matrix-level convergence statistics in the full benchmark.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/duallearn_fig1_iteration_overview.png}
+\caption{Same-seed multi-initialization dynamics for the selected case. Using one fixed seed, five initial $dz$ scales are plotted as separate curves. Non-GS panels show phase RMSE, intensity loss, and $dz$ scale versus iteration. GS panels show training traces (phase RMSE and intensity loss) with post-GS phase-RMSE endpoint markers per initialization. GS is a post-refinement step after training, so it does not define a separate per-epoch $dz$ trajectory.}
+\label{fig:duallearn_iter_all}
+\end{figure}
+
+To quantify sensitivity to random initialization and initial defocus scale, Fig.~\ref{fig:duallearn_seed_init_effect} reports all five seeds across the five initial $dz$ scales for the selected case.
+This plot complements the single best-run dynamics by showing between-seed spread and initial-$dz$ dependence for both non-GS and GS outcomes.
+The full-matrix view confirms this trend: mean non-GS RMSE by initial scale is
+\(\{0.7:0.28723,\,0.85:0.23464,\,1.0:0.23734,\,1.15:0.23240,\,1.3:0.23825\}\),
+with analogous GS means
+\(\{0.7:0.26072,\,0.85:0.21773,\,1.0:0.24571,\,1.15:0.22506,\,1.3:0.24035\}\).
+Hence very low initial scale (0.7) is consistently less robust, while mid-range initialization is generally safer.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/duallearn_fig1_seed_init_effect.png}
+\caption{Seed and initial-defocus sensitivity for the selected case. Each line corresponds to one seed. Panels show non-GS and GS phase RMSE and intensity-loss trends versus initial $dz$ scale.}
+\label{fig:duallearn_seed_init_effect}
+\end{figure}
+
+The complete-run statistics also clarify the intensity-phase relationship.
+Across all runs, the final training intensity loss proxy (`best\_l\_data`) has weak linear correlation with phase RMSE (non-GS \(r=0.036\), GS \(r=0.074\)), whereas physics consistency error correlates much more strongly with phase RMSE (non-GS \(r=0.749\), GS \(r=0.764\)).
+This supports a practical interpretation: intensity-domain objectives are necessary for optimization, but they are not sufficient alone for final scientific ranking; phase-domain metrics remain essential.
+
+Finally, paired GS dynamics are error-regime dependent.
+GS improves RMSE mostly when the non-GS run is moderate/high error (improvement rate \(70.7\%\) for non-GS RMSE in \([0.2,0.3)\), \(66.9\%\) for \(>0.3\)), but is often detrimental for already strong non-GS runs (only \(15.7\%\) improvement when non-GS RMSE \(<0.1\)).
+Therefore, GS is best treated as a targeted refinement tool, not a universally beneficial post-step.
+
+\subsection{Extended-Epoch Sensitivity Study (Best Case, 800 Epochs)}
+To test whether longer training can reduce seed and initialization sensitivity, we run an extended-epoch study on the current best-case family (S-IN-Hy) with the same 25-run setting (5 seeds \(\times\) 5 initial \(dz\) scales), but with 800 epochs.
+We then evaluate checkpoint snapshots at epochs \(200,400,600,800\).
+
+Table~\ref{tab:duallearn_800ep_checkpoints} summarizes the checkpoint statistics.
+Results do \emph{not} support the hypothesis that simply increasing epochs improves robustness.
+Across the 25 runs, mean phase RMSE changes from \(0.1600\) (epoch 200) to \(0.1745\) (epoch 800), i.e., about 9.05\% worse.
+Seed sensitivity (mean RMSE std across initial scales) increases from \(0.0779\) to \(0.0872\), and initial-scale sensitivity (mean RMSE std across seeds) increases from \(0.0962\) to \(0.1017\).
+At per-run level, only 5/25 runs improve from 200 to 800 epochs, while 20/25 degrade.
+
+\begin{table}[t]
+\centering
+\caption{Best-case 800-epoch checkpoint statistics (S-IN-Hy, 25 runs).}
+\label{tab:duallearn_800ep_checkpoints}
+\scriptsize
+\begin{tabular}{ccccc}
+\toprule
+Epoch & RMSE mean & RMSE std & Seed sens. std & Init sens. std \\
+\midrule
+200 & 0.16002 & 0.09854 & 0.07792 & 0.09617 \\
+400 & 0.17226 & 0.09939 & 0.08428 & 0.09920 \\
+600 & 0.17445 & 0.10237 & 0.08712 & 0.10166 \\
+800 & 0.17450 & 0.10246 & 0.08720 & 0.10173 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This behavior is consistent with selection-epoch statistics in the same study: selected epochs are late (range 513--799, median 727), indicating continued intensity-objective refinement does not necessarily translate into better phase recovery.
+Therefore, for this case family, longer fixed-epoch training alone is not an effective strategy for reducing stochastic sensitivity.
+
+\subsection{Summary of Experimental Findings}
+The completed study supports three main conclusions:
+\begin{itemize}
+\item Joint phase-defocus optimization is effective: top learnable-$dz$ cases achieve strong phase accuracy with no external defocus sweep.
+\item Method ranking is controlled by interactions among plane, architecture, and loss, with clear seed-dependent robustness differences.
+\item GS improves peak and median RMSE in most paired comparisons, but SSIM gains are not universal; therefore reporting both central tendency and dispersion is essential.
+\item Extending training to 800 epochs in the best-case family does not reduce seed/init sensitivity and can worsen average phase RMSE, so ``more epochs'' is not a reliable robustness fix.
+\end{itemize}
+
+\section{Conclusion}
+This paper presents a benchmark for joint phase-defocus optimization in physics-informed, instance-specific phase retrieval when defocus is only approximately known. The benchmark is designed around three questions: whether intensity-domain optimization can reliably proxy phase quality, which design choices produce the strongest phase-defocus recovery, and how strongly results depend on initialization and random seed.
+
+Across the non-GS matrix (24 cases, 5 initial defocus scales, 5 seeds; 600 runs), joint learnable-defocus reconstruction achieves strong accuracy without external defocus scanning. The best single non-GS run is \textbf{D-IN-Dt} (Phase RMSE \(=0.05208\)), while robust case-level ranking favors \textbf{S-IN-Nm} (mean Phase RMSE \(=0.06661\)). This gap between peak and robust winners shows that method selection should not rely on single best runs alone.
+
+Paired GS post-refinement yields additional but non-uniform gains. Over 600 matched non-GS/GS pairs, GS improves Phase RMSE in \(329/600\) runs (54.8\%) and reduces median Phase RMSE by 6.86\%. The best GS run (\textbf{S-IN-Nm}, Phase RMSE \(=0.03788\)) improves the best non-GS run by 27.28\%. However, SSIM improvements are case dependent, so GS is best interpreted as a targeted refinement step rather than a universally beneficial post-process.
+
+A key methodological finding is the role of metrics. The direct final Intensity RMSE and Phase RMSE are strongly coupled at global scale (non-GS Pearson/Spearman \(=0.749/0.613\), GS \(=0.764/0.642\)), supporting intensity-domain optimization as a practical proxy in this benchmark regime. At the same time, local alignment varies by quality bin, which motivates dual-metric reporting: intensity-domain selection for practicality, phase-domain ranking for scientific comparison.
+
+The extended 800-epoch study on the best-case family further shows that simply training longer is not a robust remedy for stochastic sensitivity: mean Phase RMSE and seed/initialization dispersion worsen from epoch 200 to epoch 800. Overall, the benchmark provides a reproducible protocol, clarifies robust versus peak performance tradeoffs, and offers evidence-based guidance for joint phase-defocus recovery under approximate-defocus conditions.
+
+\section*{Acknowledgment}
+\TODO{Add grants, collaborators, and lab support.}
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

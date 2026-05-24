@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Logs and scheduler outputs
+*.log
+*.out
+*.err
+slurm-*.out
+slurm-*.err
+*Output-*.out
+*Error-*.err
+
+# Large generated experiment outputs
+comparison/
+artifacts/
+checkpoints/
+models/
+results/
+
+# Cache/runtime folders
+.matplotlib/
+.ipython/
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.synctex.gz
+paper/*.fdb_latexmk
+paper/*.fls
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
